@@ -79,8 +79,10 @@
   const routes = { overview: renderOverview, leads: renderLeads, websites: renderWebsites, sales: renderSales, agents: renderAgents, finances: renderFinances };
   async function route() {
     const tab = (location.hash.replace("#", "") || "overview").split("?")[0];
-    const fn = routes[tab] || renderOverview;
-    $$("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === (routes[tab] ? tab : "overview")));
+    const agentKey = tab.startsWith("agent/") ? tab.slice(6) : null;
+    const fn = agentKey ? (view) => renderAgentPage(view, agentKey) : routes[tab] || renderOverview;
+    const activeTab = agentKey ? "agents" : routes[tab] ? tab : "overview";
+    $$("#tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === activeTab));
     clearScreen();
     const view = $("#view");
     view.innerHTML = "";
@@ -278,7 +280,7 @@
       </div>`;
 
     requestAnimationFrame(() => $$(".funnel-bar", view).forEach((b) => (b.style.width = b.dataset.w + "%")));
-    state.maps.push(new NeuralMap($("#miniMap"), { agents: s.agents, compact: true, onSelect: (key) => { state.selectedAgent = key; location.hash = "agents"; } }));
+    state.maps.push(new NeuralMap($("#miniMap"), { agents: s.agents, compact: true, onSelect: (key) => { location.hash = "agent/" + key; } }));
     mountFeed($("#feed"), s.events);
 
     const paintList = () => {
@@ -288,7 +290,7 @@
           <div style="min-width:0"><div class="name">${esc(a.name)}</div><div class="task">${esc(a.task || a.role)}</div></div>
           ${badge(a.status, STATUS_LABEL[a.status] || a.status)}
         </div>`).join("");
-      $$(".agent-row", view).forEach((r) => r.addEventListener("click", () => { state.selectedAgent = r.dataset.key; location.hash = "agents"; }));
+      $$(".agent-row", view).forEach((r) => r.addEventListener("click", () => { location.hash = "agent/" + r.dataset.key; }));
     };
     paintList();
     refreshAgentWidgets = () => { if ($("#agentList")) paintList(); };
@@ -669,7 +671,7 @@
 
     view.innerHTML = `
       <div class="page-head">
-        <div><h1>Agents</h1><p>Your AI team's neural workspace. Click any agent to see what it's doing.</p></div>
+        <div><h1>Agents</h1><p>Your AI team's 3D neural workspace. Drag to spin it, scroll to zoom, click an agent to select it.</p></div>
         <div class="toolbar"><button class="btn" data-live-toggle>${state.live ? "Pause simulation" : "Start simulation"}</button></div>
       </div>
       <div class="grid" style="grid-template-columns:minmax(0,1fr) 360px" id="agentsGrid">
@@ -734,7 +736,8 @@
         <div class="progress"><div style="width:${a.status === "standby" ? 0 : a.progress || 0}%"></div></div>
         <div class="toolbar" style="margin-top:14px">
           ${a.status === "working" ? `<button class="btn small" data-set="standby">Put on standby</button>` : `<button class="btn small primary" data-set="working">Activate</button>`}
-          <button class="btn small" id="editAgent">✏️ Edit agent</button>
+          <button class="btn small" id="editAgent">✏️ Quick edit</button>
+          <a class="btn small glow" href="#agent/${esc(a.key)}">Open agent ›</a>
           ${a.status === "awaiting_approval" ? `<a class="btn small" href="#sales">Review drafts</a>` : ""}
         </div>
         <div class="chips" style="margin-top:16px">${state.agents.map((x) => `<button class="chip ${x.key === a.key ? "active" : ""}" data-pick="${x.key}"><span class="swatch" style="background:${esc(x.color)};width:8px;height:8px;border-radius:50%"></span> ${esc(x.name.replace(" Agent", ""))}</button>`).join("")}</div>`;
@@ -913,6 +916,171 @@
     const n = raw / p;
     return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
   }
+
+  // ======================================================================
+  // AGENT PAGE ("inside" an agent): profile, instructions, tasks, chat, history
+  // ======================================================================
+  async function renderAgentPage(view, key) {
+    const a = await api("GET", `agents/${key}/detail`);
+    setAgents(await api("GET", "agents"));
+    const TASK = { todo: "To do", doing: "Doing", done: "Done" };
+    view.innerHTML = `
+      <a href="#agents" class="back">‹ All agents</a>
+      <div class="agent-hero" style="--c:${esc(a.color)}">
+        <div class="agent-hero-orb" id="heroOrb"></div>
+        <div class="agent-hero-text">
+          <div class="k">${a.key === "master" ? "Coordinator" : "Specialist agent"}</div>
+          <h1>${esc(a.name)}</h1>
+          <p>${esc(a.role)}</p>
+          <div class="toolbar">${badge(a.status, STATUS_LABEL[a.status] || a.status)}
+            <span class="muted">${esc(a.task || "Waiting for the Master Agent")}</span></div>
+        </div>
+        <div class="toolbar" style="margin-left:auto;align-self:flex-start">
+          ${a.status === "working" ? `<button class="btn" data-set="standby">Put on standby</button>` : `<button class="btn primary" data-set="working">Activate</button>`}
+        </div>
+      </div>
+
+      <div class="grid agent-grid">
+        <section class="card chat-card">
+          <div class="card-head"><div><h2>💬 Chat with ${esc(a.name)}</h2><div class="sub">Uses Claude Code on your Mac with your Claude Pro plan. Each message counts toward your Pro limits.</div></div>
+            <button class="btn small" id="clearChat">Clear chat</button></div>
+          <div id="chatBox"></div>
+        </section>
+
+        <div class="grid" style="align-content:start">
+          <section class="card">
+            <div class="card-head"><h2>📋 Tasks</h2><span class="sub">${a.tasks.filter((t) => t.status !== "done").length} open</span></div>
+            <form id="taskForm" class="toolbar" style="margin-bottom:10px"><input class="input" name="title" placeholder="Give ${esc(a.name)} a new task…" style="flex:1"><button class="btn primary">Add</button></form>
+            <div class="tasks">${a.tasks.length ? a.tasks.map((t) => `
+              <div class="atask ${t.status}" data-id="${t.id}">
+                <input type="checkbox" ${t.status === "done" ? "checked" : ""} data-done="${t.id}" aria-label="Done">
+                <span class="title">${esc(t.title)}</span>
+                <select class="input mini" data-tstatus="${t.id}">${Object.entries(TASK).map(([k, v]) => `<option value="${k}" ${t.status === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+                <button class="btn small ghost" data-tedit="${t.id}" title="Edit">✏️</button>${delBtn("data-tdel", t.id)}
+              </div>`).join("") : `<div class="empty">No tasks yet</div>`}</div>
+          </section>
+
+          <section class="card">
+            <div class="card-head"><h2>🧠 Instructions</h2><span class="sub">How this agent thinks and talks</span></div>
+            <form id="instrForm" class="form">
+              <textarea class="input" name="instructions" rows="7">${esc(a.instructions || a.default_instructions)}</textarea>
+              <div class="toolbar" style="justify-content:space-between"><button type="button" class="btn small ghost" id="instrDefault">Reset to default</button><button class="btn primary">Save instructions</button></div>
+            </form>
+          </section>
+
+          <section class="card">
+            <div class="card-head"><h2>⚙️ Settings</h2></div>
+            <form id="profileForm" class="form">
+              <div class="pair"><label>Name<input class="input" name="name" value="${esc(a.name)}" required></label>
+                <label>Color<input class="input" type="color" name="color" value="${esc(a.color)}"></label></div>
+              <label>Job description<input class="input" name="role" value="${esc(a.role)}"></label>
+              <div class="pair"><label>Status<select class="input" name="status">${Object.entries(STATUS_LABEL).map(([k, v]) => `<option value="${k}" ${a.status === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+                <label>Doing now<input class="input" name="task" value="${esc(a.task || "")}"></label></div>
+              <label>Progress<div class="range"><input type="range" name="progress" min="0" max="100" value="${a.progress || 0}" oninput="this.nextElementSibling.textContent=this.value+'%'"><b>${a.progress || 0}%</b></div></label>
+              <div class="toolbar" style="justify-content:flex-end"><button class="btn primary">Save settings</button></div>
+            </form>
+          </section>
+
+          <section class="card">
+            <div class="card-head"><h2>🕘 History</h2><span class="sub">Work handed to and from ${esc(a.name)}</span></div>
+            <div class="feed" id="agentHistory"></div>
+          </section>
+        </div>
+      </div>`;
+
+    // a small 3D orb of just this agent's corner of the brain
+    state.maps.push(new NeuralMap($("#heroOrb"), { agents: state.agents, compact: true, selected: key, onSelect: (k) => { if (k !== key) location.hash = "agent/" + k; } }));
+    mountFeed($("#agentHistory"), a.events);
+    mountChat($("#chatBox"), a, a.chat);
+
+    const reload = () => renderAgentPage(view, key).catch((e) => toast(e.message));
+    const save = async (body, msg) => { await api("PUT", "agents/" + key, body); toast(msg); clearScreen(); view.innerHTML = ""; await reload(); };
+    $$("[data-set]", view).forEach((b) => b.addEventListener("click", () => save({ status: b.dataset.set }, b.dataset.set === "working" ? "Activated" : "On standby")));
+    $("#profileForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(e.target)); d.progress = +d.progress;
+      save(d, "Settings saved");
+    });
+    $("#instrForm").addEventListener("submit", (e) => { e.preventDefault(); save({ instructions: e.target.instructions.value }, "Instructions saved"); });
+    $("#instrDefault").addEventListener("click", () => { $("#instrForm textarea").value = a.default_instructions; toast("Default restored. Click Save to keep it."); });
+    $("#clearChat").addEventListener("click", async () => { await api("DELETE", "chat/" + key); toast("Chat cleared"); clearScreen(); view.innerHTML = ""; reload(); });
+
+    const taskReload = async (msg) => { if (msg) toast(msg); clearScreen(); view.innerHTML = ""; await reload(); };
+    $("#taskForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const title = e.target.title.value.trim();
+      if (!title) return;
+      await api("POST", "agent-tasks", { agent_key: key, title }); taskReload("Task added");
+    });
+    $$("[data-done]", view).forEach((c) => c.addEventListener("change", async () => { await api("PUT", "agent-tasks/" + c.dataset.done, { status: c.checked ? "done" : "todo" }); taskReload(); }));
+    $$("[data-tstatus]", view).forEach((sel) => sel.addEventListener("change", async () => { await api("PUT", "agent-tasks/" + sel.dataset.tstatus, { status: sel.value }); taskReload(); }));
+    $$("[data-tedit]", view).forEach((b) => b.addEventListener("click", () => {
+      const t = a.tasks.find((x) => x.id === +b.dataset.tedit);
+      formModal({ title: "Edit task", fields: [{ name: "title", label: "Task", value: t.title, required: true }, { name: "status", label: "Status", type: "select", value: t.status, options: Object.entries(TASK) }],
+        onSubmit: async (d) => { await api("PUT", "agent-tasks/" + t.id, d); taskReload("Task saved"); },
+        onDelete: async () => { await api("DELETE", "agent-tasks/" + t.id); taskReload("Task deleted"); } });
+    }));
+    $$("[data-tdel]", view).forEach((b) => confirmButton(b, async () => { await api("DELETE", "agent-tasks/" + b.dataset.tdel); taskReload("Task deleted"); }));
+  }
+
+  // ---------- chat component (used on agent pages and in the chat drawer) ----------
+  function mountChat(el, agent, messages) {
+    const fmt = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>");
+    const bubble = (m) => `<div class="msg ${m.role}">${m.role === "assistant" ? `<span class="who" style="background:${esc(agent.color)}">${esc(agentInitials(agent))}</span>` : ""}<div class="b">${fmt(m.text)}</div></div>`;
+    const starters = agent.key === "master"
+      ? ["What should I focus on today?", "How is the business doing?", "Which leads look most promising?"]
+      : ["What are you working on?", "What should we do next?", "Give me 3 ideas to get more customers"];
+    el.innerHTML = `
+      <div class="chat-log">${messages.length ? messages.map(bubble).join("") : `<div class="chat-empty">Say hi to ${esc(agent.name)}. It can see your live dashboard numbers.</div>`}</div>
+      <div class="chips chat-starters">${starters.map((q) => `<button class="chip" type="button">${esc(q)}</button>`).join("")}</div>
+      <form class="chat-input"><textarea class="input" rows="1" placeholder="Message ${esc(agent.name)}…" maxlength="4000"></textarea><button class="btn glow" aria-label="Send">Send</button></form>`;
+    const log = $(".chat-log", el), form = $(".chat-input", el), box = $("textarea", form), btn = $("button", form);
+    const scroll = () => { log.scrollTop = log.scrollHeight; };
+    scroll();
+    const send = async (text) => {
+      text = text.trim();
+      if (!text || btn.disabled) return;
+      $(".chat-empty", log)?.remove();
+      log.insertAdjacentHTML("beforeend", bubble({ role: "user", text }));
+      log.insertAdjacentHTML("beforeend", `<div class="msg assistant typing"><span class="who" style="background:${esc(agent.color)}">${esc(agentInitials(agent))}</span><div class="b"><i></i><i></i><i></i></div></div>`);
+      scroll(); box.value = ""; btn.disabled = true;
+      try {
+        const reply = await api("POST", "chat/" + agent.key, { message: text });
+        $(".typing", log)?.remove();
+        log.insertAdjacentHTML("beforeend", bubble(reply));
+        tick();
+      } catch (e) {
+        $(".typing", log)?.remove();
+        log.insertAdjacentHTML("beforeend", `<div class="msg error"><div class="b">⚠️ ${esc(e.message)}</div></div>`);
+        box.value = text;
+      }
+      btn.disabled = false; scroll(); box.focus();
+    };
+    form.addEventListener("submit", (e) => { e.preventDefault(); send(box.value); });
+    box.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(box.value); } });
+    box.addEventListener("input", () => { box.style.height = "auto"; box.style.height = Math.min(140, box.scrollHeight) + "px"; });
+    $$(".chat-starters .chip", el).forEach((c) => c.addEventListener("click", () => send(c.textContent)));
+  }
+
+  // floating chat button: talk to any agent from any page
+  async function openChatDrawer(key = "master") {
+    const a = await api("GET", `agents/${key}/detail`);
+    const panel = openDrawer(`
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
+        <select class="input" id="chatPick" style="flex:1">${state.agents.map((x) => `<option value="${x.key}" ${x.key === key ? "selected" : ""}>💬 ${esc(x.name)}</option>`).join("")}</select>
+        <a class="btn small" href="#agent/${esc(key)}" id="chatOpen">Open agent ›</a>
+        <button class="btn ghost" data-close aria-label="Close">✕</button>
+      </div>
+      <div id="drawerChat" class="drawer-chat"></div>`);
+    mountChat($("#drawerChat", panel), a, a.chat);
+    $("#chatPick", panel).addEventListener("change", (e) => openChatDrawer(e.target.value));
+    $("#chatOpen", panel).addEventListener("click", closeDrawer);
+    setTimeout(() => $("#drawerChat textarea", panel)?.focus(), 300);
+  }
+  const fab = document.createElement("button");
+  fab.className = "chat-fab"; fab.title = "Chat with your agents"; fab.innerHTML = "💬";
+  fab.addEventListener("click", async () => { if (!state.agents.length) setAgents(await api("GET", "agents")); openChatDrawer(); });
+  document.body.appendChild(fab);
 
   // ======================================================================
   // PAYMENTS (Stripe)

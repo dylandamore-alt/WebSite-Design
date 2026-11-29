@@ -34,6 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import agent_ai
 import site_builder
 import stripe_client
 
@@ -162,6 +163,21 @@ CREATE TABLE IF NOT EXISTS agent_events (
     message TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'todo',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_key TEXT NOT NULL,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -190,6 +206,7 @@ CREATE TABLE IF NOT EXISTS stripe_payments (
 # Columns added after the first version. Older databases get them automatically.
 NEW_COLUMNS = {
     "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT")],
+    "agents": [("instructions", "TEXT")],
 }
 
 
@@ -199,6 +216,8 @@ def migrate(conn):
         for name, kind in cols:
             if name not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    for key, text in agent_ai.DEFAULT_INSTRUCTIONS.items():
+        conn.execute("UPDATE agents SET instructions=? WHERE key=? AND (instructions IS NULL OR instructions='')", (text, key))
     conn.commit()
 
 db_lock = threading.Lock()
@@ -305,6 +324,22 @@ def seed(conn, rnd=None):
             "INSERT INTO agents (key,name,role,color,status,task,progress,tasks_done,updated_at)"
             " VALUES (?,?,?,?,?,?,?,?,?)",
             (key, name, role, color, st, task, prog, rnd.randint(4, 40), ts))
+        conn.execute("UPDATE agents SET instructions=? WHERE key=?", (agent_ai.DEFAULT_INSTRUCTIONS.get(key, ""), key))
+    starter_tasks = {
+        "master": [("Review this week's pipeline", "doing"), ("Plan next week's lead search", "todo")],
+        "lead_finder": [("Find bakeries without websites in Springfield", "doing"), ("Check community boards in Riverside", "todo")],
+        "research": [("Verify phone numbers for 12 new leads", "doing")],
+        "design": [("Create a color palette for a dog groomer", "todo")],
+        "development": [("Build demo site for a plumbing company", "doing")],
+        "qa": [("Test all demo sites on a phone", "todo")],
+        "sales": [("Write outreach for 3 demo-ready leads", "done")],
+        "account": [("Monthly check-in call with customers", "todo")],
+        "finance": [("Prepare the monthly profit report", "todo")],
+    }
+    for key, items in starter_tasks.items():
+        for title, status in items:
+            conn.execute("INSERT INTO agent_tasks (agent_key,title,status,created_at,updated_at) VALUES (?,?,?,?,?)",
+                         (key, title, status, ts, ts))
 
     # 128 leads. Stage mix gives the pipeline 128 / 46 / 12 / 8 / 3.
     stage_plan = (["converted"] * 3 + ["contacted"] * 5 + ["demo"] * 4 +
@@ -461,7 +496,7 @@ def reset_data(conn, mode):
     backup = DATA_DIR / f"backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
     shutil.copyfile(DB_PATH, backup)
     for table in ["stripe_payments", "payment_links", "activities", "drafts", "transactions",
-                  "websites", "leads", "agent_events"]:
+                  "websites", "leads", "agent_events", "agent_tasks", "chat_messages"]:
         conn.execute(f"DELETE FROM {table}")
     conn.execute("DELETE FROM sqlite_sequence WHERE name NOT IN ('settings')")
     manual_until.clear()
@@ -658,7 +693,7 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
-            if path.startswith("/api/payments") or path.startswith("/api/settings"):
+            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status")):
                 result = self.payments_api(method, path[5:])
                 if isinstance(result, tuple):
                     self.send_json(*result)
@@ -716,8 +751,75 @@ class Handler(BaseHTTPRequestHandler):
             r = conn.execute("SELECT value FROM settings WHERE key='stripe_secret_key'").fetchone()
         return r["value"] if r else None
 
+    def snapshot(self, key):
+        """A compact picture of the business that the agent can read before answering."""
+        with db_lock:
+            s = summary(conn)
+            fin = finance_summary(conn)
+            snap = {
+                "today": date.today().isoformat(),
+                "numbers": s["kpis"],
+                "pipeline": {p["label"]: p["count"] for p in s["pipeline"]},
+                "money_this_month": {"revenue": fin["this_month"]["income"], "expenses": fin["this_month"]["expense"],
+                                     "recurring_per_month": fin["recurring"]},
+                "agents": [{"name": a["name"], "status": a["status"], "doing": a["task"]} for a in s["agents"]],
+                "your_tasks": [dict(title=r["title"], status=r["status"]) for r in conn.execute(
+                    "SELECT title,status FROM agent_tasks WHERE agent_key=? ORDER BY id DESC LIMIT 15", (key,))],
+                "recent_activity": [e["message"] for e in s["events"][:8]],
+                "recent_leads": [dict(business=r["business"], type=r["category"], city=r["city"], stage=r["stage"])
+                                 for r in conn.execute("SELECT business,category,city,stage FROM leads ORDER BY updated_at DESC LIMIT 15")],
+                "pending_email_drafts": [r["subject"] for r in conn.execute("SELECT subject FROM drafts WHERE status='pending' LIMIT 5")],
+            }
+        return snap
+
+    def claude_path(self):
+        with db_lock:
+            r = conn.execute("SELECT value FROM settings WHERE key='claude_path'").fetchone()
+        return agent_ai.find_claude(r["value"] if r else None)
+
     def payments_api(self, method, path):
         parts = path.strip("/").split("/")
+        if parts[0] == "ai-status" and method == "GET":
+            return {"claude_path": self.claude_path()}
+        if parts[0] == "chat" and len(parts) == 2:
+            key = parts[1]
+            with db_lock:
+                agent = conn.execute("SELECT * FROM agents WHERE key=?", (key,)).fetchone()
+            if not agent:
+                raise ApiError(404, "Agent not found")
+            if method == "DELETE":
+                with db_lock:
+                    conn.execute("DELETE FROM chat_messages WHERE agent_key=?", (key,))
+                    conn.commit()
+                return {"ok": True}
+            if method == "POST":
+                message = (self.body().get("message") or "").strip()[:4000]
+                if not message:
+                    raise ApiError(400, "Type a message first")
+                with db_lock:
+                    history = rows(conn.execute(
+                        "SELECT role,text FROM chat_messages WHERE agent_key=? ORDER BY id DESC LIMIT 12", (key,)))[::-1]
+                    conn.execute("INSERT INTO chat_messages (agent_key,role,text,created_at) VALUES (?,?,?,?)", (key, "user", message, now()))
+                    conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key=? AND status!='working'",
+                                 ("Chatting with you", now(), key))
+                    conn.commit()
+                prompt = agent_ai.build_prompt(dict(agent), self.snapshot(key), history, message)
+                try:
+                    reply = agent_ai.ask(self.claude_path(), prompt, str(DATA_DIR / "agent-chat"))
+                except agent_ai.AIError as e:
+                    with db_lock:
+                        conn.execute("DELETE FROM chat_messages WHERE id=(SELECT MAX(id) FROM chat_messages WHERE agent_key=?)", (key,))
+                        conn.commit()
+                    raise ApiError(503, str(e))
+                ts = now()
+                with db_lock:
+                    cur = conn.execute("INSERT INTO chat_messages (agent_key,role,text,created_at) VALUES (?,?,?,?)",
+                                       (key, "assistant", reply, ts))
+                    if key != "master":
+                        conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                                     (key, "master", f"Answered a question from you", ts))
+                    conn.commit()
+                    return dict(conn.execute("SELECT * FROM chat_messages WHERE id=?", (cur.lastrowid,)).fetchone())
         if parts[0] == "settings":
             if method == "GET":
                 key = self.stripe_key()
@@ -1017,6 +1119,20 @@ class Handler(BaseHTTPRequestHandler):
         if res == "agents":
             if method == "GET" and ident is None and not parts[1:]:
                 return rows(conn.execute("SELECT * FROM agents"))
+            if method == "GET" and len(parts) == 3 and parts[2] == "detail":
+                key = parts[1]
+                a = conn.execute("SELECT * FROM agents WHERE key=?", (key,)).fetchone()
+                if not a:
+                    raise ApiError(404, "Agent not found")
+                out = dict(a)
+                out["default_instructions"] = agent_ai.DEFAULT_INSTRUCTIONS.get(key, "")
+                out["tasks"] = rows(conn.execute(
+                    "SELECT * FROM agent_tasks WHERE agent_key=? ORDER BY status='done', id DESC", (key,)))
+                out["events"] = rows(conn.execute(
+                    "SELECT * FROM agent_events WHERE from_agent=? OR to_agent=? ORDER BY id DESC LIMIT 60", (key, key)))
+                out["chat"] = rows(conn.execute(
+                    "SELECT * FROM chat_messages WHERE agent_key=? ORDER BY id DESC LIMIT 100", (key,)))[::-1]
+                return out
             if method == "POST" and len(parts) > 1 and parts[1] == "simulate":
                 return simulate_step(conn)
             if method == "PUT" and len(parts) > 1:
@@ -1045,6 +1161,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "Color must look like #6366f1")
                 name = (b.get("name") or old["name"]).strip()
                 role = (b.get("role") or old["role"]).strip()
+                if "instructions" in b:
+                    conn.execute("UPDATE agents SET instructions=? WHERE key=?", ((b.get("instructions") or "").strip(), key))
                 manual_until[key] = datetime.now().timestamp() + MANUAL_HOLD_SECONDS
                 conn.execute("UPDATE agents SET name=?, role=?, color=?, status=?, task=?, progress=?, updated_at=? WHERE key=?",
                              (name, role, color, status, task, progress, now(), key))
@@ -1053,6 +1171,38 @@ class Handler(BaseHTTPRequestHandler):
                                  ("master", key, "Activated on your request", now()))
                 conn.commit()
                 return dict(conn.execute("SELECT * FROM agents WHERE key=?", (key,)).fetchone())
+
+        if res == "agent-tasks":
+            if method == "POST" and ident is None:
+                b = self.body()
+                title = (b.get("title") or "").strip()
+                if not title or not conn.execute("SELECT 1 FROM agents WHERE key=?", (b.get("agent_key"),)).fetchone():
+                    raise ApiError(400, "Task title and agent are required")
+                ts = now()
+                cur = conn.execute("INSERT INTO agent_tasks (agent_key,title,status,created_at,updated_at) VALUES (?,?,?,?,?)",
+                                   (b["agent_key"], title, b.get("status") or "todo", ts, ts))
+                conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                             ("master", b["agent_key"], f"New task: {title}", ts))
+                conn.commit()
+                return {"id": cur.lastrowid}, 201
+            if method == "PUT" and ident:
+                b = self.body()
+                old = conn.execute("SELECT * FROM agent_tasks WHERE id=?", (ident,)).fetchone()
+                if not old:
+                    raise ApiError(404, "Task not found")
+                status = b.get("status", old["status"])
+                if status not in ("todo", "doing", "done"):
+                    raise ApiError(400, "Unknown status")
+                title = (b.get("title") or old["title"]).strip()
+                conn.execute("UPDATE agent_tasks SET title=?, status=?, updated_at=? WHERE id=?", (title, status, now(), ident))
+                if status == "done" and old["status"] != "done":
+                    conn.execute("UPDATE agents SET tasks_done=tasks_done+1 WHERE key=?", (old["agent_key"],))
+                conn.commit()
+                return {"ok": True}
+            if method == "DELETE" and ident:
+                conn.execute("DELETE FROM agent_tasks WHERE id=?", (ident,))
+                conn.commit()
+                return {"ok": True}
 
         if res == "events" and method == "GET":
             after = int(q.get("after") or 0)

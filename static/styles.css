@@ -348,3 +348,47 @@ code { background: var(--bg-2); padding: 1px 6px; border-radius: 6px; font-size:
 .pay-link .input { flex: 1; font-size: 13px; }
 
 .mini-neural.workspace { height: 230px; }
+
+/* ---------- agent page ---------- */
+.back { display: inline-block; margin-bottom: 12px; text-decoration: none; color: var(--muted); font-weight: 500; }
+.back:hover { color: var(--ink); }
+.agent-hero { display: flex; gap: 22px; align-items: center; padding: 18px 22px; margin-bottom: 18px; border-radius: 24px; flex-wrap: wrap;
+  background: radial-gradient(500px 200px at 0% 50%, color-mix(in srgb, var(--c) 18%, transparent), transparent 70%), linear-gradient(120deg, #ffffff, #f3f4ff);
+  border: 1px solid rgba(99, 102, 241, .15); box-shadow: var(--shadow); }
+.agent-hero-orb { width: 180px; height: 140px; position: relative; flex: none; border-radius: 18px; overflow: hidden; }
+.agent-hero-orb canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.agent-hero .k { font-size: 11px; letter-spacing: .16em; text-transform: uppercase; color: var(--c); font-weight: 700; }
+.agent-hero h1 { font-size: 30px; }
+.agent-hero p { margin: 2px 0 8px; color: var(--muted); }
+.agent-grid { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: start; }
+.chat-card { position: sticky; top: 86px; }
+.tasks { display: grid; gap: 6px; }
+.atask { display: grid; grid-template-columns: auto 1fr auto auto auto; gap: 8px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 12px; }
+.atask.done .title { text-decoration: line-through; color: var(--faint); }
+.atask.doing { border-color: #c7d2fe; background: #f5f7ff; }
+.atask input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--indigo); }
+.input.mini { padding: 3px 6px; font-size: 12px; }
+
+/* ---------- chat ---------- */
+.chat-log { height: 440px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 6px 2px 10px; }
+.drawer-chat .chat-log { height: calc(100vh - 260px); }
+.chat-empty { margin: auto; color: var(--muted); text-align: center; max-width: 280px; }
+.msg { display: flex; gap: 8px; align-items: flex-end; max-width: 88%; animation: slidein .3s ease; }
+.msg .b { padding: 10px 14px; border-radius: 16px; line-height: 1.5; white-space: normal; overflow-wrap: anywhere; }
+.msg.user { align-self: flex-end; }
+.msg.user .b { background: var(--ink); color: #fff; border-bottom-right-radius: 4px; }
+.msg.assistant .b { background: var(--bg-2); border-bottom-left-radius: 4px; }
+.msg.error .b { background: var(--bad-bg); color: #991b1b; }
+.msg .who { width: 28px; height: 28px; border-radius: 9px; color: #fff; font-size: 11px; font-weight: 700; display: grid; place-items: center; flex: none; }
+.typing .b { display: flex; gap: 4px; }
+.typing .b i { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); animation: blink 1s infinite; }
+.typing .b i:nth-child(2) { animation-delay: .2s; } .typing .b i:nth-child(3) { animation-delay: .4s; }
+.chat-starters { margin: 6px 0 10px; }
+.chat-starters .chip { font-size: 12px; }
+.chat-input { display: flex; gap: 8px; align-items: flex-end; }
+.chat-input textarea { flex: 1; resize: none; min-height: 42px; max-height: 140px; }
+.chat-fab { position: fixed; right: 22px; bottom: 22px; z-index: 40; width: 58px; height: 58px; border-radius: 50%; border: 0; cursor: pointer; font-size: 24px;
+  background: var(--grad); color: #fff; box-shadow: 0 12px 30px rgba(99, 102, 241, .45); transition: transform .15s; }
+.chat-fab:hover { transform: scale(1.06); }
+@media (max-width: 1100px) { .agent-grid { grid-template-columns: 1fr; } .chat-card { position: static; } }
+@media (max-width: 760px) { .agent-hero-orb { width: 100%; } .chat-log { height: 360px; } .atask { grid-template-columns: auto 1fr auto; } .atask .mini, .atask [data-tedit] { display: none; } }
