@@ -395,7 +395,12 @@
           <label>Monthly fee $ (if a customer)<input class="input" name="monthly_fee" type="number" step="1" min="0" value="${esc(l.monthly_fee || 0)}"></label>
         </div>
         <label>Where it was found<input class="input" name="source" value="${esc(l.source)}"></label>
-        <label>Notes<textarea class="input" name="notes">${esc(l.notes)}</textarea></label>
+        <label>Notes (private, only you see these)<textarea class="input" name="notes">${esc(l.notes)}</textarea></label>
+        <h3 style="font-size:14px;margin:8px 0 -4px">Shown on their website</h3>
+        <p class="muted" style="margin:0;font-size:12px">Leave any of these empty and the website uses a good default for this type of business.</p>
+        <label>About the business<textarea class="input" name="description" rows="3" placeholder="A short story about the business, in their words">${esc(l.description)}</textarea></label>
+        <label>Services (one per line, like "Leak repair - Fast fixes for any leak")<textarea class="input" name="services" rows="4">${esc(l.services)}</textarea></label>
+        <label>Opening hours (one line per day, like "Mon: 8:00-17:00" or "Sun: Closed")<textarea class="input" name="hours" rows="7" placeholder="Mon: 9:00-17:00&#10;Tue: 9:00-17:00&#10;…&#10;Sun: Closed">${esc(l.hours)}</textarea></label>
         <div class="toolbar" style="justify-content:flex-end"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">${lead ? "Save" : "Add lead"}</button></div>
       </form>`);
     $("#leadForm", card).addEventListener("submit", async (e) => {
@@ -425,6 +430,7 @@
         <select class="input" id="stageSel">${STAGES.map(([k, v]) => `<option value="${k}" ${l.stage === k ? "selected" : ""}>${v}</option>`).join("")}</select>
         ${site ? `<a class="btn" href="/preview/${site.id}" target="_blank">Open website preview ↗</a>` : `<button class="btn glow" id="makeSite">Create demo website</button>`}
         <button class="btn" id="editLead">Edit</button>
+        <button class="btn" id="askPay">💳 Request payment</button>
       </div>
       <dl class="kv">
         <dt>Contact</dt><dd>${esc(l.contact_name || "–")}</dd>
@@ -451,6 +457,7 @@
       toast("Demo website created");
       tick(); showLead(id, onChange); onChange && onChange();
     });
+    $("#askPay", panel).addEventListener("click", () => requestPayment(l, () => showLead(id, onChange)));
     $("#editLead", panel).addEventListener("click", () => leadForm(l, () => { showLead(id, onChange); onChange && onChange(); }));
     $$("[data-edit-note]", panel).forEach((b) => b.addEventListener("click", () => {
       const a = l.activities.find((x) => x.id === +b.dataset.editNote);
@@ -777,7 +784,8 @@
     const leads = (await api("GET", "leads")).filter((l) => l.stage === "converted");
 
     view.innerHTML = `
-      <div class="page-head"><div><h1>Finances</h1><p>Money in, money out, and what's left over.</p></div></div>
+      <div class="page-head"><div><h1>Finances</h1><p>Money in, money out, and what's left over.</p></div>
+        <div class="toolbar"><button class="btn primary" id="finPay">💳 Request a payment</button></div></div>
       <div class="grid kpis">
         ${kpi("Revenue this month", money(tm.income), `Last month ${money(f.last_month.income)}`, "#257de0", "💵")}
         ${kpi("Expenses this month", money(tm.expense), `Last month ${money(f.last_month.expense)}`, "#f47230", "🧾")}
@@ -820,6 +828,14 @@
       </section>`;
 
     drawBarChart($("#chart"), f.months);
+
+    // Stripe payments card (added after the chart row)
+    const payCard = document.createElement("section");
+    payCard.className = "card";
+    payCard.style.marginTop = "18px";
+    $(".grid.two", view).after(payCard);
+    renderPaymentsCard(payCard, () => route());
+    $("#finPay").addEventListener("click", () => requestPayment(null, () => route()));
 
     $("#txForm").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -897,6 +913,146 @@
     const n = raw / p;
     return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
   }
+
+  // ======================================================================
+  // PAYMENTS (Stripe)
+  // ======================================================================
+  async function stripeStatus() {
+    try { return (await api("GET", "settings")).stripe; } catch (e) { return { connected: false }; }
+  }
+
+  async function requestPayment(lead, done) {
+    const st = await stripeStatus();
+    if (!st.connected) {
+      toast("Connect Stripe first: it takes about 5 minutes.");
+      return openSettings("stripe");
+    }
+    const leads = lead ? [lead] : (await api("GET", "leads")).filter((l) => l.stage !== "discovered");
+    formModal({
+      title: "Request a payment",
+      intro: (st.mode === "test" ? "Test mode: no real money moves. " : "") + "This makes a secure Stripe payment page you can send to your client.",
+      submit: "Create payment link",
+      fields: [
+        { name: "lead_id", label: "Which client?", type: "select", value: lead ? lead.id : "", options: [["", "No client (general payment)"], ...leads.map((l) => [l.id, `${l.business} (${l.city || ""})`])] },
+        { name: "monthly", label: "Type of payment", type: "select", value: "0", options: [["0", "One-time (for example a setup fee)"], ["1", "Monthly plan (charges every month)"]] },
+        { name: "amount", label: "Amount in $", type: "number", value: "", required: true, half: true },
+        { name: "description", label: "What it's for", value: "", placeholder: "Website setup", half: true },
+      ],
+      onSubmit: async (d) => {
+        const link = await api("POST", "payments", { lead_id: d.lead_id ? +d.lead_id : null, monthly: d.monthly === "1", amount: +d.amount, description: d.description });
+        setTimeout(() => showPaymentLink(link, lead || leads.find((x) => x.id === link.lead_id)), 50);
+        done && done();
+      },
+    });
+  }
+
+  function showPaymentLink(link, lead) {
+    const card = openModal(`
+      <h2 style="margin-bottom:6px">Payment link ready ✅</h2>
+      <p class="muted" style="margin:0 0 14px">Send this link to your client. When they pay, click <b>Sync payments</b> in Finances and the money is added automatically.</p>
+      <div class="pay-link"><input class="input" readonly value="${esc(link.url)}"><button class="btn small" id="copyLink">Copy</button></div>
+      <div class="toolbar" style="margin-top:14px;justify-content:flex-end">
+        <a class="btn" href="${esc(link.url)}" target="_blank">Open it ↗</a>
+        <button class="btn primary" id="mailLink">✉️ Email it to the client</button>
+      </div>
+      ${link.mode === "test" ? `<p class="muted" style="font-size:12px;margin-top:12px">Test mode: pay with card 4242 4242 4242 4242, any future date and any 3 numbers.</p>` : ""}`);
+    $("#copyLink", card).addEventListener("click", async () => { try { await navigator.clipboard.writeText(link.url); toast("Link copied"); } catch (e) { toast("Select the link and copy it"); } });
+    $("#mailLink", card).addEventListener("click", () => {
+      const first = ((lead && lead.contact_name) || "").split(" ")[0];
+      const body = `Hi ${first || "there"},\n\nHere is the secure link to pay for ${link.description}${link.monthly ? " (charged monthly)" : ""}: ${money(link.amount, true)}.\n\n${link.url}\n\nThank you!\nDylan`;
+      window.location.href = `mailto:${encodeURIComponent((lead && lead.email) || "")}?subject=${encodeURIComponent("Payment for " + link.description)}&body=${encodeURIComponent(body)}`;
+      toast("Opened as a draft in your mail app");
+    });
+  }
+
+  async function renderPaymentsCard(el, refresh) {
+    const st = await stripeStatus();
+    if (!st.connected) {
+      el.innerHTML = `<div class="card-head"><div><h2>Online payments with Stripe</h2><div class="sub">Send clients a link to pay by card. Payments land here automatically.</div></div>
+        <button class="btn glow" id="connectStripe">Connect Stripe</button></div>
+        <p class="muted" style="margin:0">Not connected yet. It's free to set up, and you can try everything in test mode first without real money.</p>`;
+      $("#connectStripe", el).addEventListener("click", () => openSettings("stripe"));
+      return;
+    }
+    const links = await api("GET", "payments");
+    el.innerHTML = `<div class="card-head"><div><h2>Online payments with Stripe</h2><div class="sub">${st.mode === "test" ? badge("pending", "Test mode") : badge("approved", "Live")} ${esc(st.account || "")}</div></div>
+        <div class="toolbar"><button class="btn" id="syncPay">🔄 Sync payments</button><button class="btn primary" id="newPay">+ Request payment</button></div></div>
+      ${links.length ? `<div class="table-wrap"><table><thead><tr><th>Client</th><th>For</th><th>Type</th><th class="num">Amount</th><th>Status</th><th class="num">Link</th></tr></thead><tbody>
+        ${links.map((p) => `<tr><td>${esc(p.business || "No client")}</td><td>${esc(p.description)}</td><td>${p.monthly ? "Monthly" : "One-time"}</td>
+          <td class="num">${money(p.amount, true)}</td><td>${p.status === "paid" ? badge("approved", "Paid " + money(p.paid_total)) : badge("pending", "Waiting")}</td>
+          <td class="num"><div class="row-actions"><button class="btn small" data-show-link="${p.id}">Share</button>${delBtn("data-del-link", p.id)}</div></td></tr>`).join("")}
+      </tbody></table></div>` : `<div class="empty">No payment requests yet. Click "Request payment" to make your first link.</div>`}`;
+    $("#newPay", el).addEventListener("click", () => requestPayment(null, refresh));
+    const sync = async (quiet) => {
+      try {
+        const r = await api("POST", "payments/sync");
+        if (r.added) { toast(`Added ${r.added} new payment${r.added > 1 ? "s" : ""} (${money(r.total, true)}) to Finances`); refresh(); }
+        else if (!quiet) toast("Up to date: no new payments yet");
+      } catch (e) { if (!quiet) toast(e.message); }
+    };
+    $("#syncPay", el).addEventListener("click", () => sync(false));
+    $$("[data-show-link]", el).forEach((b) => b.addEventListener("click", () => { const p = links.find((x) => x.id === +b.dataset.showLink); showPaymentLink(p, p); }));
+    $$("[data-del-link]", el).forEach((b) => confirmButton(b, async () => { await api("DELETE", "payments/" + b.dataset.delLink); toast("Removed from the list"); refresh(); }));
+    if (links.some((p) => p.status === "waiting" || p.monthly)) sync(true);
+  }
+
+  // ======================================================================
+  // SETTINGS (Stripe key, start fresh)
+  // ======================================================================
+  async function openSettings(focus) {
+    const st = await stripeStatus();
+    const card = openModal(`
+      <div style="display:flex;justify-content:space-between;align-items:center"><h2>Settings</h2><button class="btn ghost" data-close aria-label="Close">✕</button></div>
+
+      <section class="set-block" id="setStripe">
+        <h3>💳 Stripe payments</h3>
+        ${st.connected
+          ? `<p>Connected ${st.mode === "test" ? badge("pending", "Test mode") : badge("approved", "Live")} to <b>${esc(st.account || "your account")}</b> with key <code>${esc(st.key_hint)}</code>.</p>
+             <div class="toolbar"><button class="btn small" id="swapKey">Use a different key</button><button class="btn small danger" id="dropKey">Disconnect</button></div>`
+          : `<p class="muted">Paste your Stripe <b>secret key</b> below. It's saved only on this Mac, never on GitHub. Start with a <b>test</b> key (it begins with <code>sk_test_</code>) so you can practice without real money.</p>`}
+        <form id="keyForm" class="toolbar" style="margin-top:10px;${st.connected ? "display:none" : ""}">
+          <input class="input" name="key" type="password" autocomplete="off" placeholder="sk_test_…" style="flex:1;min-width:220px">
+          <button class="btn primary">Save key</button>
+        </form>
+        <details class="howto"><summary>How do I get my key?</summary><ol>
+          <li>Go to <a href="https://dashboard.stripe.com/register" target="_blank">stripe.com</a> and create a free account (email and password).</li>
+          <li>In the Stripe dashboard, make sure <b>Test mode</b> is switched on (top right).</li>
+          <li>Click <b>Developers</b>, then <b>API keys</b>.</li>
+          <li>Next to <b>Secret key</b>, click <b>Reveal</b>, then copy it.</li>
+          <li>Paste it in the box above and click <b>Save key</b>.</li>
+        </ol><p class="muted">When you're ready for real payments, finish Stripe's business setup, switch off Test mode, and paste the live key (<code>sk_live_…</code>) here instead.</p></details>
+      </section>
+
+      <section class="set-block danger-zone">
+        <h3>🧹 Start fresh</h3>
+        <p class="muted">Clear all leads, websites, emails, money and agent history so every number is 0. Your Stripe connection stays. A backup copy is saved first, just in case.</p>
+        <div class="toolbar"><input class="input" id="resetWord" placeholder='Type RESET to confirm' style="width:180px">
+          <button class="btn danger" id="resetEmpty">Reset everything to 0</button>
+          <button class="btn" id="resetDemo">Bring back the demo data</button></div>
+      </section>`);
+
+    $("#keyForm", card).addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("button", e.target); btn.disabled = true; btn.textContent = "Checking…";
+      try {
+        const r = await api("PUT", "settings", { stripe_secret_key: e.target.key.value.trim() });
+        toast(`Stripe connected (${r.mode} mode)`); closeModal(); if (location.hash.startsWith("#finances")) route();
+      } catch (err) { toast(err.message); btn.disabled = false; btn.textContent = "Save key"; }
+    });
+    $("#swapKey", card)?.addEventListener("click", () => { $("#keyForm", card).style.display = ""; });
+    if ($("#dropKey", card)) confirmButton($("#dropKey", card), async () => { await api("DELETE", "settings"); toast("Stripe disconnected"); closeModal(); route(); });
+    const doReset = async (mode) => {
+      if ($("#resetWord", card).value.trim() !== "RESET") { toast('Type RESET in the box first'); $("#resetWord", card).focus(); return; }
+      const r = await api("POST", "reset", { mode, confirm: "RESET" });
+      state.lastEventId = 0;
+      closeModal(); toast(mode === "empty" ? "Everything is back to 0. Backup saved as " + r.backup : "Demo data is back");
+      if (location.hash === "#overview") route(); else location.hash = "overview";
+    };
+    $("#resetEmpty", card).addEventListener("click", () => doReset("empty"));
+    $("#resetDemo", card).addEventListener("click", () => doReset("demo"));
+    if (focus === "stripe") setTimeout(() => $("#keyForm input", card)?.focus(), 300);
+  }
+  $("#settingsBtn").addEventListener("click", () => openSettings());
 
   // ---------- start ----------
   route();

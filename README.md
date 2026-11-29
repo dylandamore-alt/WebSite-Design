@@ -45,6 +45,17 @@ Everything in the app can be changed with buttons, and every change is saved to 
 - **Finances:** add, edit or delete income and expenses.
 - **Overview:** the numbers are worked out from your data, so they update by themselves. Click a number to jump to the tab where you can change what's behind it.
 
+## Customer websites
+
+Each demo website is a complete, clickable site built from that business's details: menu, about, services, gallery, reviews, opening hours with a live "Open now" badge, a map with directions, click-to-call, and a contact form. Messages sent through the form show up on the lead in your dashboard.
+
+To change what a site shows, open the lead and click **Edit**. Fill in "About the business", "Services" and "Opening hours". Anything left empty uses a good default for that type of business.
+
+## Settings (⚙️ top right)
+
+- **Stripe payments:** paste your Stripe secret key to take card payments. In **Finances**, click **Request a payment** to make a payment link (one-time or monthly) and email it to a client. Click **Sync payments** and paid amounts are added to Finances automatically. Start with a test key (`sk_test_…`) and pay with the test card `4242 4242 4242 4242`. The key is stored only in `data/agency.db` on your Mac.
+- **Start fresh:** type `RESET` and click **Reset everything to 0** to clear all the demo data. A backup copy is saved in `data/` first. **Bring back the demo data** does the opposite.
+
 ## Your data
 
 - Everything is stored in `data/agency.db` (SQLite) on your Mac. It is not uploaded to GitHub.

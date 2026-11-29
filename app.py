@@ -23,6 +23,7 @@ This file uses only Python's built-in libraries, so there is nothing to install.
 import json
 import random
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -32,6 +33,9 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+import site_builder
+import stripe_client
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -158,7 +162,44 @@ CREATE TABLE IF NOT EXISTS agent_events (
     message TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE TABLE IF NOT EXISTS payment_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+    stripe_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    amount REAL NOT NULL,
+    monthly INTEGER NOT NULL DEFAULT 0,
+    description TEXT,
+    mode TEXT,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    paid_total REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stripe_payments (
+    object_id TEXT PRIMARY KEY,
+    link_id TEXT,
+    transaction_id INTEGER,
+    created_at TEXT NOT NULL
+);
 """
+
+# Columns added after the first version. Older databases get them automatically.
+NEW_COLUMNS = {
+    "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT")],
+}
+
+
+def migrate(conn):
+    for table, cols in NEW_COLUMNS.items():
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in cols:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    conn.commit()
 
 db_lock = threading.Lock()
 
@@ -406,10 +447,32 @@ def init_db(reset=False):
     fresh = not DB_PATH.exists()
     conn = connect()
     conn.executescript(SCHEMA)
+    migrate(conn)
     if fresh:
         seed(conn)
         print("Created a new database with demo data:", DB_PATH)
     return conn
+
+
+def reset_data(conn, mode):
+    """mode 'empty' wipes everything to zero; 'demo' brings back the demo data.
+    A backup copy of the database is saved first, just in case."""
+    conn.commit()
+    backup = DATA_DIR / f"backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
+    shutil.copyfile(DB_PATH, backup)
+    for table in ["stripe_payments", "payment_links", "activities", "drafts", "transactions",
+                  "websites", "leads", "agent_events"]:
+        conn.execute(f"DELETE FROM {table}")
+    conn.execute("DELETE FROM sqlite_sequence WHERE name NOT IN ('settings')")
+    manual_until.clear()
+    if mode == "demo":
+        conn.execute("DELETE FROM agents")
+        seed(conn)
+    else:
+        ts = now()
+        conn.execute("UPDATE agents SET status='standby', task=NULL, progress=0, tasks_done=0, updated_at=?", (ts,))
+        conn.commit()
+    return backup.name
 
 
 # --------------------------------------------------------------------------
@@ -490,6 +553,8 @@ def simulate_step(conn, rnd=random):
     """Pretend one piece of work moves between two agents (demo animation)."""
     t = datetime.now().timestamp()
     held = lambda key: manual_until.get(key, 0) > t
+    if not conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0]:
+        return {"idle": True}
     frm, to, msg = rnd.choice(HANDOFFS)
     leads = rows(conn.execute("SELECT business FROM leads ORDER BY RANDOM() LIMIT 1"))
     text = fill_message(msg, rnd, leads)
@@ -519,59 +584,8 @@ def simulate_step(conn, rnd=random):
 
 
 # --------------------------------------------------------------------------
-# Customer website preview (a real page you could show a business owner)
+# Customer website preview: see site_builder.py
 # --------------------------------------------------------------------------
-
-def render_preview(site, lead):
-    name = escape(site["name"])
-    color = site["color"] if re.fullmatch(r"#[0-9a-fA-F]{6}", site["color"] or "") else "#6366f1"
-    cat = (lead or {}).get("category") or "Bakery"
-    tagline = escape(site["tagline"] or TAGLINES.get(cat, "Proudly serving our neighbors."))
-    services = SERVICES.get(cat, ["Friendly service", "Fair prices", "Local experts"])
-    city = escape((lead or {}).get("city") or "your town")
-    phone = escape((lead or {}).get("phone") or "(555) 000-0000")
-    address = escape((lead or {}).get("address") or "")
-    tpl = site["template"]
-    hero_bg = {
-        "classic": f"linear-gradient(135deg, {color} 0%, {color}cc 60%, #ffffff00 140%)",
-        "bold": f"radial-gradient(circle at 20% 20%, {color}, #111827 75%)",
-        "minimal": "#ffffff",
-    }.get(tpl, color)
-    hero_ink = "#111827" if tpl == "minimal" else "#ffffff"
-    svc = "".join(f"<div class='card'><div class='dot'></div><h3>{escape(s)}</h3>"
-                  f"<p>Quality {escape(s.lower())} from a team that knows {city}.</p></div>" for s in services)
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{name}</title>
-<style>
-*{{box-sizing:border-box}}body{{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;color:#111827;background:#fafafa}}
-nav{{display:flex;justify-content:space-between;align-items:center;padding:18px 6vw;background:{'#fff' if tpl=='minimal' else 'transparent'};position:absolute;left:0;right:0;top:0;color:{hero_ink}}}
-nav b{{font-size:18px}} nav a{{color:inherit;text-decoration:none;margin-left:22px;font-size:14px;opacity:.9}}
-.hero{{min-height:420px;display:flex;flex-direction:column;justify-content:center;padding:120px 6vw 70px;background:{hero_bg};color:{hero_ink}}}
-.hero h1{{font-size:clamp(34px,6vw,60px);margin:0 0 12px;letter-spacing:-.02em}}
-.hero p{{font-size:20px;opacity:.9;margin:0 0 28px;max-width:560px}}
-.btn{{display:inline-block;background:{'#111827' if tpl!='minimal' else color};color:#fff;padding:14px 26px;border-radius:999px;text-decoration:none;font-weight:600;width:max-content}}
-{'.hero{border-bottom:6px solid '+color+'}' if tpl=='minimal' else ''}
-section{{padding:64px 6vw}} h2{{font-size:30px;margin:0 0 26px}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px}}
-.card{{background:#fff;border-radius:16px;padding:24px;box-shadow:0 1px 3px #0001,0 8px 24px #0000000a}}
-.card h3{{margin:12px 0 6px}} .card p{{margin:0;color:#4b5563;line-height:1.5}}
-.dot{{width:38px;height:38px;border-radius:12px;background:{color}22;border:2px solid {color}}}
-.contact{{background:{color}10}} .contact p{{font-size:18px;margin:6px 0}}
-footer{{padding:26px 6vw;color:#6b7280;font-size:13px;background:#fff}}
-.badge{{position:fixed;bottom:14px;right:14px;background:#111827;color:#fff;font-size:12px;padding:8px 12px;border-radius:999px;opacity:.85}}
-</style></head><body>
-<nav><b>{name}</b><span><a href="#services">Services</a><a href="#contact">Contact</a></span></nav>
-<div class="hero"><h1>{name}</h1><p>{tagline}</p><a class="btn" href="#contact">Call {phone}</a></div>
-<section id="services"><h2>What we do</h2><div class="grid">{svc}</div></section>
-<section><h2>Why neighbors choose us</h2><div class="grid">
-<div class="card"><h3>Local &amp; trusted</h3><p>Family-run and proudly serving {city}.</p></div>
-<div class="card"><h3>Rated {escape(str((lead or {}).get('rating') or '4.9'))} stars</h3><p>Our customers keep coming back.</p></div>
-<div class="card"><h3>Easy to reach</h3><p>Call, text or stop by. We answer.</p></div></div></section>
-<section id="contact" class="contact"><h2>Visit or call</h2><p>{phone}</p><p>{address}</p></section>
-<footer>&copy; {date.today().year} {name}. Demo website made by your agency.</footer>
-<div class="badge">Preview · not published</div>
-</body></html>"""
 
 
 # --------------------------------------------------------------------------
@@ -579,7 +593,8 @@ footer{{padding:26px 6vw;color:#6b7280;font-size:13px;background:#fff}}
 # --------------------------------------------------------------------------
 
 LEAD_FIELDS = ["business", "category", "city", "contact_name", "phone", "email", "address",
-               "stage", "has_website", "rating", "source", "notes", "monthly_fee"]
+               "stage", "has_website", "rating", "source", "notes", "monthly_fee",
+               "description", "services", "hours"]
 SITE_FIELDS = ["lead_id", "name", "template", "color", "tagline", "status", "qa_score"]
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
         ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
@@ -643,7 +658,13 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
-            if path.startswith("/api/"):
+            if path.startswith("/api/payments") or path.startswith("/api/settings"):
+                result = self.payments_api(method, path[5:])
+                if isinstance(result, tuple):
+                    self.send_json(*result)
+                else:
+                    self.send_json(result)
+            elif path.startswith("/api/"):
                 with db_lock:
                     result = self.api(method, path[5:], query)
                 if isinstance(result, tuple):
@@ -685,13 +706,162 @@ class Handler(BaseHTTPRequestHandler):
             if not site:
                 return self.send_html("<h1>Website not found</h1>", 404)
             lead = conn.execute("SELECT * FROM leads WHERE id=?", (site["lead_id"],)).fetchone()
-        self.send_html(render_preview(dict(site), dict(lead) if lead else None))
+        self.send_html(site_builder.render_site(dict(site), dict(lead) if lead else None, int(m.group(1))))
+
+    # --- Stripe payments and settings ---
+    # These talk to Stripe over the internet, so the database is only locked
+    # for the short moments we read or write it.
+    def stripe_key(self):
+        with db_lock:
+            r = conn.execute("SELECT value FROM settings WHERE key='stripe_secret_key'").fetchone()
+        return r["value"] if r else None
+
+    def payments_api(self, method, path):
+        parts = path.strip("/").split("/")
+        if parts[0] == "settings":
+            if method == "GET":
+                key = self.stripe_key()
+                with db_lock:
+                    acct = conn.execute("SELECT value FROM settings WHERE key='stripe_account'").fetchone()
+                return {"stripe": {"connected": bool(key), "mode": stripe_client.mode_of(key),
+                                   "key_hint": (key[:8] + "…" + key[-4:]) if key else None,
+                                   "account": acct["value"] if acct else None}}
+            if method == "PUT":
+                key = (self.body().get("stripe_secret_key") or "").strip()
+                if not stripe_client.mode_of(key):
+                    raise ApiError(400, "That doesn't look like a Stripe secret key. It should start with sk_test_ (or sk_live_).")
+                try:
+                    info = stripe_client.check_key(key)
+                except stripe_client.StripeError as e:
+                    raise ApiError(400, str(e))
+                with db_lock:
+                    conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('stripe_secret_key',?)", (key,))
+                    conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('stripe_account',?)", (info["account"],))
+                    conn.commit()
+                return {"ok": True, **info}
+            if method == "DELETE":
+                with db_lock:
+                    conn.execute("DELETE FROM settings WHERE key IN ('stripe_secret_key','stripe_account')")
+                    conn.commit()
+                return {"ok": True}
+
+        if parts[0] == "payments":
+            if method == "GET" and len(parts) == 1:
+                with db_lock:
+                    return rows(conn.execute(
+                        "SELECT p.*, l.business, l.email, l.contact_name FROM payment_links p "
+                        "LEFT JOIN leads l ON l.id=p.lead_id ORDER BY p.id DESC"))
+            if method == "POST" and len(parts) == 1:
+                b = self.body()
+                key = self.stripe_key()
+                try:
+                    amount = float(b.get("amount"))
+                except (TypeError, ValueError):
+                    raise ApiError(400, "Amount must be a number")
+                desc = (b.get("description") or "").strip() or ("Monthly website plan" if b.get("monthly") else "Website setup")
+                with db_lock:
+                    lead = conn.execute("SELECT * FROM leads WHERE id=?", (b.get("lead_id"),)).fetchone() if b.get("lead_id") else None
+                try:
+                    link = stripe_client.create_payment_link(
+                        key, amount=amount, description=desc, monthly=bool(b.get("monthly")),
+                        lead_id=lead["id"] if lead else None, customer_name=lead["business"] if lead else "")
+                except stripe_client.StripeError as e:
+                    raise ApiError(400, str(e))
+                ts = now()
+                with db_lock:
+                    cur = conn.execute(
+                        "INSERT INTO payment_links (lead_id,stripe_id,url,amount,monthly,description,mode,status,created_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                        (lead["id"] if lead else None, link["stripe_id"], link["url"], amount, 1 if b.get("monthly") else 0,
+                         desc, stripe_client.mode_of(key), "waiting", ts))
+                    if lead:
+                        conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                                     (lead["id"], "payment", f"Payment link created: {desc}, ${amount:,.2f}{' per month' if b.get('monthly') else ''}.", ts))
+                    conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                                 ("finance", "account", f"Payment link ready{' for ' + lead['business'] if lead else ''}", ts))
+                    conn.commit()
+                    return dict(conn.execute("SELECT * FROM payment_links WHERE id=?", (cur.lastrowid,)).fetchone()), 201
+            if method == "POST" and parts[1:] == ["sync"]:
+                key = self.stripe_key()
+                with db_lock:
+                    links = {r["stripe_id"]: dict(r) for r in conn.execute("SELECT * FROM payment_links")}
+                if not links:
+                    return {"added": 0, "total": 0}
+                try:
+                    paid = stripe_client.fetch_paid(key, set(links))
+                except stripe_client.StripeError as e:
+                    raise ApiError(400, str(e))
+                added, total = 0, 0.0
+                with db_lock:
+                    for p in paid:
+                        if conn.execute("SELECT 1 FROM stripe_payments WHERE object_id=?", (p["object_id"],)).fetchone():
+                            continue
+                        link = links[p["link_id"]]
+                        lead = conn.execute("SELECT * FROM leads WHERE id=?", (link["lead_id"],)).fetchone() if link["lead_id"] else None
+                        who = lead["business"] if lead else (p.get("email") or "a client")
+                        category = "Monthly plan" if p["kind"] == "monthly" else (link["description"] or "Stripe payment")
+                        cur = conn.execute(
+                            "INSERT INTO transactions (kind,category,description,amount,date,lead_id) VALUES (?,?,?,?,?,?)",
+                            ("income", category[:60], f"Paid on Stripe by {who}" + (" (test mode)" if link["mode"] == "test" else ""),
+                             p["amount"], p["date"], link["lead_id"]))
+                        conn.execute("INSERT INTO stripe_payments (object_id,link_id,transaction_id,created_at) VALUES (?,?,?,?)",
+                                     (p["object_id"], p["link_id"], cur.lastrowid, now()))
+                        conn.execute("UPDATE payment_links SET status='paid', paid_total=paid_total+? WHERE stripe_id=?",
+                                     (p["amount"], p["link_id"]))
+                        if lead:
+                            ts = now()
+                            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                                         (lead["id"], "payment", f"Paid ${p['amount']:,.2f} on Stripe ({category}).", ts))
+                            if p["kind"] == "monthly":
+                                conn.execute("UPDATE leads SET monthly_fee=? WHERE id=?", (link["amount"], lead["id"]))
+                            conn.execute("UPDATE leads SET stage='converted', has_website=1, updated_at=? WHERE id=?", (ts, lead["id"]))
+                        conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                                     ("finance", "master", f"{who} paid ${p['amount']:,.2f} on Stripe", now()))
+                        added += 1
+                        total += p["amount"]
+                    conn.commit()
+                return {"added": added, "total": total}
+            if method == "DELETE" and len(parts) == 2 and parts[1].isdigit():
+                with db_lock:
+                    conn.execute("DELETE FROM payment_links WHERE id=?", (int(parts[1]),))
+                    conn.commit()
+                return {"ok": True}
+        raise ApiError(404, "Not found")
 
     # --- the API ---
     def api(self, method, path, q):
         parts = path.split("/")
         res, ident = parts[0], (int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None)
         sub = parts[2] if len(parts) > 2 else None
+
+        if res == "inquiries" and method == "POST":
+            b = self.body()
+            name = (b.get("name") or "").strip()[:120]
+            message = (b.get("message") or "").strip()[:4000]
+            if not name or not message:
+                raise ApiError(400, "Name and message are required")
+            site = conn.execute("SELECT * FROM websites WHERE id=?", (b.get("website_id"),)).fetchone()
+            if not site:
+                raise ApiError(404, "Website not found")
+            ts = now()
+            contact = ", ".join(x for x in [(b.get("phone") or "").strip()[:40], (b.get("email") or "").strip()[:120]] if x)
+            service = (b.get("service") or "").strip()[:120]
+            text = f"Website message from {name}{' (' + contact + ')' if contact else ''}{' about ' + service if service else ''}: {message}"
+            if site["lead_id"]:
+                conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                             (site["lead_id"], "inquiry", text, ts))
+                conn.execute("UPDATE leads SET updated_at=? WHERE id=?", (ts, site["lead_id"]))
+            conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                         ("account", "master", f"New message from {name} on the {site['name']} website", ts))
+            conn.commit()
+            return {"ok": True}, 201
+
+        if res == "reset" and method == "POST":
+            b = self.body()
+            if b.get("confirm") != "RESET" or b.get("mode") not in ("empty", "demo"):
+                raise ApiError(400, "Type RESET to confirm")
+            backup = reset_data(conn, b["mode"])
+            return {"ok": True, "backup": backup}
 
         if res == "summary" and method == "GET":
             return summary(conn)

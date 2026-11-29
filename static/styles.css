@@ -289,7 +289,7 @@ td .sub { color: var(--muted); font-size: 12px; }
 .tl::before { content: ""; position: absolute; left: 8px; top: 16px; bottom: 0; width: 2px; background: var(--line); }
 .tl:last-child::before { display: none; }
 .tl .d { width: 18px; height: 18px; border-radius: 50%; border: 3px solid var(--surface); box-shadow: 0 0 0 1px var(--line-strong); background: var(--indigo); margin-top: 1px; }
-.tl.agent .d { background: var(--cyan); } .tl.email .d { background: var(--pink); } .tl.stage .d { background: #f59e0b; }
+.tl.agent .d { background: var(--cyan); } .tl.email .d { background: var(--pink); } .tl.stage .d { background: #f59e0b; } .tl.inquiry .d { background: #22c55e; } .tl.payment .d { background: #257de0; }
 .tl .when { color: var(--faint); font-size: 11px; }
 
 .toast { position: fixed; bottom: 22px; left: 50%; transform: translate(-50%, 20px); background: var(--ink); color: #fff; padding: 10px 16px; border-radius: 12px; opacity: 0; transition: all .25s; z-index: 70; pointer-events: none; box-shadow: var(--shadow-lg); }
@@ -331,3 +331,20 @@ input[type="color"].input { padding: 3px; height: 38px; width: 100%; cursor: poi
 .range b { min-width: 42px; text-align: right; color: var(--ink); }
 a.kpi-link { color: inherit; text-decoration: none; display: block; transition: transform .15s, box-shadow .2s; }
 a.kpi-link:hover { transform: translateY(-2px); box-shadow: 0 14px 34px rgba(15, 23, 42, .1); }
+
+/* ---------- settings & payments ---------- */
+.icon-btn { width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--line); background: var(--surface); cursor: pointer; font-size: 16px; display: grid; place-items: center; }
+.icon-btn:hover { background: var(--bg-2); }
+.set-block { border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-top: 14px; }
+.set-block h3 { font-size: 15px; margin-bottom: 6px; }
+.set-block p { margin: 6px 0; }
+.danger-zone { border-color: #fecaca; background: #fff7f7; }
+.howto { margin-top: 10px; font-size: 13px; }
+.howto summary { cursor: pointer; color: var(--indigo); font-weight: 500; }
+.howto ol { padding-left: 20px; margin: 8px 0; }
+.howto li { margin: 4px 0; }
+code { background: var(--bg-2); padding: 1px 6px; border-radius: 6px; font-size: 12px; }
+.pay-link { display: flex; gap: 8px; }
+.pay-link .input { flex: 1; font-size: 13px; }
+
+.mini-neural.workspace { height: 230px; }
