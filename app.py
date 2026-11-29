@@ -1,0 +1,904 @@
+#!/usr/bin/env python3
+"""
+Agency Command Center
+=====================
+
+A small local web app for running an AI web-design agency.
+
+How to start it (on a Mac, in Terminal, inside this folder):
+
+    python3 app.py
+
+Then open http://localhost:8420 in your browser (it opens automatically).
+
+Everything runs on your own computer:
+  * The database is a single file: data/agency.db (SQLite).
+  * Nothing is sent to any paid service.
+  * Delete data/agency.db (or run `python3 app.py --reset`) to start over
+    with fresh demo data.
+
+This file uses only Python's built-in libraries, so there is nothing to install.
+"""
+
+import json
+import random
+import re
+import sqlite3
+import sys
+import threading
+import webbrowser
+from datetime import date, datetime, timedelta
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent
+STATIC = ROOT / "static"
+DATA_DIR = ROOT / "data"
+DB_PATH = DATA_DIR / "agency.db"
+HOST = "127.0.0.1"   # only reachable from this computer
+PORT = 8420
+
+STAGES = ["discovered", "qualified", "demo", "contacted", "converted"]
+STAGE_LABELS = {
+    "discovered": "Discovered",
+    "qualified": "Qualified",
+    "demo": "Demo created",
+    "contacted": "Contacted",
+    "converted": "Converted",
+}
+
+AGENTS = [
+    # key, name, role, color
+    ("master", "Master Agent", "Delegates tasks and coordinates all agents", "#6366f1"),
+    ("lead_finder", "Lead Finder", "Finds businesses without websites", "#0ea5e9"),
+    ("research", "Research Agent", "Verifies businesses and contact details", "#14b8a6"),
+    ("design", "Design Agent", "Creates branding and website layouts", "#ec4899"),
+    ("development", "Development Agent", "Builds functional websites", "#8b5cf6"),
+    ("qa", "Quality Control", "Tests websites and fixes issues", "#f59e0b"),
+    ("sales", "Sales Agent", "Prepares pitches and outreach", "#f97316"),
+    ("account", "Account Manager", "Manages customers and follow-ups", "#22c55e"),
+    ("finance", "Finance Agent", "Tracks revenue, expenses and profitability", "#3b82f6"),
+]
+
+# Which agent usually hands work to which (used by the live simulation).
+HANDOFFS = [
+    ("master", "lead_finder", "Start a search for local businesses without websites"),
+    ("lead_finder", "research", "Sent {n} new leads to verify"),
+    ("research", "master", "Verified {n} leads, {m} qualified"),
+    ("master", "design", "Create a brand and layout for {biz}"),
+    ("design", "development", "Layout and colors ready for {biz}"),
+    ("development", "qa", "Demo site for {biz} ready to test"),
+    ("qa", "development", "Found {m} small issues on {biz}, sent back"),
+    ("qa", "master", "{biz} demo passed all checks"),
+    ("master", "sales", "Prepare a pitch for {biz}"),
+    ("sales", "master", "Outreach draft for {biz} waiting for your approval"),
+    ("master", "account", "Schedule a follow-up with {biz}"),
+    ("account", "finance", "{biz} paid their monthly plan"),
+    ("finance", "master", "Monthly profit report updated"),
+    ("master", "research", "Double-check phone numbers for new leads"),
+]
+
+
+# --------------------------------------------------------------------------
+# Database
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS leads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    business TEXT NOT NULL,
+    category TEXT,
+    city TEXT,
+    contact_name TEXT,
+    phone TEXT,
+    email TEXT,
+    address TEXT,
+    stage TEXT NOT NULL DEFAULT 'discovered',
+    has_website INTEGER NOT NULL DEFAULT 0,
+    rating REAL,
+    source TEXT,
+    notes TEXT,
+    monthly_fee REAL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS activities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS websites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    template TEXT NOT NULL DEFAULT 'classic',
+    color TEXT NOT NULL DEFAULT '#6366f1',
+    tagline TEXT,
+    status TEXT NOT NULL DEFAULT 'draft',
+    qa_score INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drafts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id INTEGER REFERENCES leads(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('income','expense')),
+    category TEXT NOT NULL,
+    description TEXT,
+    amount REAL NOT NULL,
+    date TEXT NOT NULL,
+    lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS agents (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    color TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'standby',
+    task TEXT,
+    progress INTEGER DEFAULT 0,
+    tasks_done INTEGER DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_agent TEXT NOT NULL,
+    to_agent TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+db_lock = threading.Lock()
+
+
+def connect():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def rows(cur):
+    return [dict(r) for r in cur.fetchall()]
+
+
+# --------------------------------------------------------------------------
+# Demo data
+# --------------------------------------------------------------------------
+
+NAME_A = ["Sunny", "Oak", "Maple", "Blue Door", "Golden", "Harbor", "Riverside", "Main Street",
+          "Copper", "Bright", "Evergreen", "Lucky", "Summit", "Willow", "Red Barn", "Cedar",
+          "Hometown", "Northside", "Silver", "Corner", "Prairie", "Lakeside", "Old Mill", "Pine"]
+CATEGORIES = {
+    "Bakery": ["Bakery", "Bake Shop", "Breads"],
+    "Plumbing": ["Plumbing", "Pipe & Drain", "Plumbing Co."],
+    "Landscaping": ["Landscaping", "Lawn Care", "Gardens"],
+    "Hair Salon": ["Salon", "Hair Studio", "Cuts"],
+    "Auto Repair": ["Auto Repair", "Garage", "Auto Care"],
+    "Cleaning": ["Cleaning", "Maids", "Clean Co."],
+    "Restaurant": ["Diner", "Kitchen", "Grill"],
+    "Dog Grooming": ["Pet Spa", "Grooming", "Paws"],
+    "Electrician": ["Electric", "Electrical", "Wiring"],
+    "Florist": ["Flowers", "Florist", "Blooms"],
+    "Fitness": ["Fitness", "Gym", "Yoga"],
+    "Barber": ["Barbers", "Barber Shop", "Fades"],
+}
+CITIES = ["Maple Grove", "Riverside", "Cedar Falls", "Springfield", "Lakewood", "Fairview",
+          "Georgetown", "Franklin", "Clinton", "Greenville"]
+FIRST = ["Maria", "James", "Linda", "Carlos", "Aisha", "Tom", "Grace", "Omar", "Nina", "Peter",
+         "Rosa", "Ken", "Diane", "Luis", "Hannah", "Sam", "Priya", "Victor", "Jenny", "Andre"]
+LAST = ["Lopez", "Smith", "Nguyen", "Patel", "Brown", "Garcia", "Kim", "Miller", "Jones",
+        "Davis", "Wilson", "Moore", "Clark", "Lewis", "Hall", "Young"]
+STREETS = ["Main St", "Oak Ave", "Elm St", "2nd St", "Park Rd", "Mill Rd", "Lake Dr", "Church St"]
+SOURCES = ["Public map listing", "Local directory", "Chamber of commerce list",
+           "Community board", "Yelp-style review site"]
+
+TAGLINES = {
+    "Bakery": "Fresh bread and pastries, baked every morning.",
+    "Plumbing": "Fast, honest plumbing for your home.",
+    "Landscaping": "Beautiful yards without the hassle.",
+    "Hair Salon": "Look good, feel great.",
+    "Auto Repair": "Reliable repairs at fair prices.",
+    "Cleaning": "A spotless home, every time.",
+    "Restaurant": "Home-style cooking, made with love.",
+    "Dog Grooming": "Happy, clean pups.",
+    "Electrician": "Safe, licensed electrical work.",
+    "Florist": "Flowers for every moment.",
+    "Fitness": "Stronger together.",
+    "Barber": "Classic cuts, modern style.",
+}
+SERVICES = {
+    "Bakery": ["Custom cakes", "Daily fresh bread", "Catering trays"],
+    "Plumbing": ["Leak repair", "Water heaters", "24/7 emergencies"],
+    "Landscaping": ["Lawn mowing", "Garden design", "Seasonal cleanup"],
+    "Hair Salon": ["Cuts & styling", "Color", "Treatments"],
+    "Auto Repair": ["Oil changes", "Brakes", "Diagnostics"],
+    "Cleaning": ["Home cleaning", "Move-out cleaning", "Office cleaning"],
+    "Restaurant": ["Breakfast", "Lunch specials", "Takeout"],
+    "Dog Grooming": ["Bath & brush", "Full groom", "Nail trims"],
+    "Electrician": ["Repairs", "Panel upgrades", "Lighting installs"],
+    "Florist": ["Weddings", "Same-day delivery", "Sympathy flowers"],
+    "Fitness": ["Group classes", "Personal training", "Open gym"],
+    "Barber": ["Haircuts", "Beard trims", "Hot towel shaves"],
+}
+SITE_COLORS = ["#6366f1", "#0ea5e9", "#14b8a6", "#ec4899", "#f97316", "#22c55e", "#8b5cf6", "#ef4444"]
+TEMPLATES = ["classic", "bold", "minimal"]
+
+
+def seed(conn, rnd=None):
+    rnd = rnd or random.Random(42)
+    today = date.today()
+    ts = now()
+
+    # Agents
+    statuses = {
+        "master": ("working", "Coordinating today's work", 60),
+        "lead_finder": ("working", "Researching local businesses", 45),
+        "research": ("working", "Verifying 12 leads", 70),
+        "design": ("standby", None, 0),
+        "development": ("working", "Building website demo", 35),
+        "qa": ("standby", None, 0),
+        "sales": ("awaiting_approval", "Outreach drafts need your OK", 100),
+        "account": ("standby", None, 0),
+        "finance": ("standby", None, 0),
+    }
+    for key, name, role, color in AGENTS:
+        st, task, prog = statuses[key]
+        conn.execute(
+            "INSERT INTO agents (key,name,role,color,status,task,progress,tasks_done,updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (key, name, role, color, st, task, prog, rnd.randint(4, 40), ts))
+
+    # 128 leads. Stage mix gives the pipeline 128 / 46 / 12 / 8 / 3.
+    stage_plan = (["converted"] * 3 + ["contacted"] * 5 + ["demo"] * 4 +
+                  ["qualified"] * 34 + ["discovered"] * 82)
+    used = set()
+    leads = []
+    for i, stage in enumerate(stage_plan):
+        cat = rnd.choice(list(CATEGORIES))
+        while True:
+            biz = f"{rnd.choice(NAME_A)} {rnd.choice(CATEGORIES[cat])}"
+            if biz not in used:
+                used.add(biz)
+                break
+        first, last = rnd.choice(FIRST), rnd.choice(LAST)
+        city = rnd.choice(CITIES)
+        slug = re.sub(r"[^a-z]", "", biz.lower())[:14]
+        created = today - timedelta(days=rnd.randint(1, 120) if stage != "discovered" else rnd.randint(0, 40))
+        verified = stage != "discovered"
+        lead = {
+            "business": biz, "category": cat, "city": city,
+            "contact_name": f"{first} {last}",
+            "phone": f"(555) {rnd.randint(200, 989)}-{rnd.randint(1000, 9999)}",
+            "email": f"{first.lower()}@{slug}.example" if verified or rnd.random() < 0.3 else "",
+            "address": f"{rnd.randint(10, 9900)} {rnd.choice(STREETS)}, {city}",
+            "stage": stage, "has_website": 0,
+            "rating": round(rnd.uniform(3.6, 5.0), 1),
+            "source": rnd.choice(SOURCES),
+            "notes": "",
+            "monthly_fee": 0,
+            "created_at": created.isoformat() + "T09:00:00",
+        }
+        cur = conn.execute(
+            "INSERT INTO leads (business,category,city,contact_name,phone,email,address,stage,has_website,"
+            "rating,source,notes,monthly_fee,created_at,updated_at) VALUES "
+            "(:business,:category,:city,:contact_name,:phone,:email,:address,:stage,:has_website,"
+            ":rating,:source,:notes,:monthly_fee,:created_at,:created_at)", lead)
+        lead["id"] = cur.lastrowid
+        lead["created"] = created
+        leads.append(lead)
+
+        conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                     (lead["id"], "agent", f"Lead Finder found this business on a {lead['source'].lower()}.",
+                      lead["created_at"]))
+        if verified:
+            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                         (lead["id"], "agent", "Research Agent verified phone, address and that there is no website.",
+                          (created + timedelta(days=1)).isoformat() + "T10:30:00"))
+
+    # Websites for every lead at "demo" or later (12)
+    for lead in leads:
+        if lead["stage"] in ("demo", "contacted", "converted"):
+            status = {"demo": "ready", "contacted": "ready", "converted": "live"}[lead["stage"]]
+            if lead["stage"] == "demo" and rnd.random() < 0.5:
+                status = "in_review"
+            made = lead["created"] + timedelta(days=3)
+            conn.execute(
+                "INSERT INTO websites (lead_id,name,template,color,tagline,status,qa_score,created_at,updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (lead["id"], lead["business"], rnd.choice(TEMPLATES), rnd.choice(SITE_COLORS),
+                 TAGLINES[lead["category"]], status, rnd.randint(86, 100) if status != "in_review" else None,
+                 made.isoformat() + "T14:00:00", made.isoformat() + "T14:00:00"))
+            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                         (lead["id"], "agent", "Design and Development Agents built a demo website.",
+                          made.isoformat() + "T14:00:00"))
+        if lead["stage"] in ("contacted", "converted"):
+            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                         (lead["id"], "email", "Outreach email approved by you and saved to your email drafts.",
+                          (lead["created"] + timedelta(days=5)).isoformat() + "T11:00:00"))
+
+    # Customers: the 3 converted leads pay a setup fee and a monthly plan
+    converted = [l for l in leads if l["stage"] == "converted"]
+    plans = [(950, 150), (750, 100), (1200, 150)]
+    for lead, (setup, monthly) in zip(converted, plans):
+        conn.execute("UPDATE leads SET monthly_fee=?, has_website=1 WHERE id=?", (monthly, lead["id"]))
+        conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                     (lead["id"], "note", f"Signed! ${setup} setup plus ${monthly}/month care plan.",
+                      (lead["created"] + timedelta(days=9)).isoformat() + "T16:00:00"))
+
+    # Outreach drafts waiting for approval (for the "demo" leads)
+    for lead in [l for l in leads if l["stage"] == "demo"][:3]:
+        first = lead["contact_name"].split()[0]
+        body = (f"Hi {first},\n\nI noticed {lead['business']} doesn't have a website yet, so I made a free "
+                f"demo to show what yours could look like. It has your services, hours and a simple way for "
+                f"customers in {lead['city']} to call you.\n\nWould you like to take a look? If you like it, "
+                f"I can have it live within a week.\n\nBest,\nDylan")
+        conn.execute("INSERT INTO drafts (lead_id,subject,body,status,created_at) VALUES (?,?,?,?,?)",
+                     (lead["id"], f"A free website demo for {lead['business']}", body, "pending", ts))
+
+    # Finances: last 6 months. This month adds up to $2,450 of revenue.
+    def month_start(offset):
+        y, m = today.year, today.month - offset
+        while m <= 0:
+            m += 12
+            y -= 1
+        return date(y, m, 1)
+
+    income_by_month = {5: [("Setup fee", 600)], 4: [("Setup fee", 750), ("Monthly plan", 100)],
+                       3: [("Setup fee", 950), ("Monthly plan", 250)],
+                       2: [("Setup fee", 800), ("Monthly plan", 250), ("Add-on", 120)],
+                       1: [("Setup fee", 1200), ("Monthly plan", 400)],
+                       0: [("Setup fee", 1200), ("Setup fee", 750), ("Monthly plan", 400), ("Add-on", 100)]}
+    for off, items in income_by_month.items():
+        start = month_start(off)
+        for j, (cat, amt) in enumerate(items):
+            d = start + timedelta(days=min(3 + j * 6, 26))
+            if d > today:
+                d = today
+            desc = {"Setup fee": "New website setup fee", "Monthly plan": "Customer care plans",
+                    "Add-on": "Extra page for a customer"}[cat]
+            lead_id = converted[j % len(converted)]["id"] if off == 0 and cat == "Setup fee" else None
+            if lead_id:
+                desc = "Setup fee from " + next(l["business"] for l in converted if l["id"] == lead_id)
+            conn.execute("INSERT INTO transactions (kind,category,description,amount,date,lead_id) VALUES (?,?,?,?,?,?)",
+                         ("income", cat, desc, amt, d.isoformat(), lead_id))
+        expenses = [("Software", "Claude subscription", 100), ("Software", "Domain names", 24 + off * 3),
+                    ("Marketing", "Printed flyers", 35 if off % 2 == 0 else 0), ("Hosting", "Website hosting", 30)]
+        for cat, desc, amt in expenses:
+            if amt:
+                d = start + timedelta(days=2)
+                conn.execute("INSERT INTO transactions (kind,category,description,amount,date) VALUES (?,?,?,?,?)",
+                             ("expense", cat, desc, amt, min(d, today).isoformat()))
+
+    # A few recent agent events so the feed is not empty
+    for k in range(8):
+        frm, to, msg = HANDOFFS[k]
+        conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                     (frm, to, fill_message(msg, rnd, leads), (datetime.now() - timedelta(minutes=40 - k * 5)).isoformat(timespec="seconds")))
+    conn.commit()
+
+
+def fill_message(msg, rnd, leads=None):
+    biz = rnd.choice(leads)["business"] if leads else "a local bakery"
+    return msg.format(n=rnd.randint(3, 15), m=rnd.randint(1, 4), biz=biz)
+
+
+def init_db(reset=False):
+    DATA_DIR.mkdir(exist_ok=True)
+    if reset and DB_PATH.exists():
+        DB_PATH.unlink()
+    fresh = not DB_PATH.exists()
+    conn = connect()
+    conn.executescript(SCHEMA)
+    if fresh:
+        seed(conn)
+        print("Created a new database with demo data:", DB_PATH)
+    return conn
+
+
+# --------------------------------------------------------------------------
+# Business logic used by the API
+# --------------------------------------------------------------------------
+
+def pipeline(conn):
+    counts = {s: 0 for s in STAGES}
+    for r in conn.execute("SELECT stage, COUNT(*) c FROM leads GROUP BY stage"):
+        if r["stage"] in counts:
+            counts[r["stage"]] = r["c"]
+    # Each stage counts every lead that reached it or went further.
+    out, running = [], 0
+    for s in reversed(STAGES):
+        running += counts[s]
+        out.append({"stage": s, "label": STAGE_LABELS[s], "count": running, "current": counts[s]})
+    return list(reversed(out))
+
+
+def month_key(d):
+    return d[:7]
+
+
+def finance_summary(conn):
+    today = date.today()
+    months = []
+    y, m = today.year, today.month
+    for _ in range(6):
+        months.append(f"{y:04d}-{m:02d}")
+        m -= 1
+        if m == 0:
+            m, y = 12, y - 1
+    months.reverse()
+    data = {k: {"month": k, "income": 0.0, "expense": 0.0} for k in months}
+    for r in conn.execute("SELECT kind, amount, date FROM transactions"):
+        k = month_key(r["date"])
+        if k in data:
+            data[k][r["kind"]] += r["amount"]
+    series = list(data.values())
+    cur = series[-1]
+    prev = series[-2]
+    mrr = conn.execute("SELECT COALESCE(SUM(monthly_fee),0) FROM leads WHERE stage='converted'").fetchone()[0]
+    by_cat = rows(conn.execute(
+        "SELECT kind, category, SUM(amount) total FROM transactions WHERE substr(date,1,7)=? "
+        "GROUP BY kind, category ORDER BY total DESC", (months[-1],)))
+    return {"months": series, "this_month": cur, "last_month": prev, "recurring": mrr, "by_category": by_cat}
+
+
+def summary(conn):
+    p = pipeline(conn)
+    fin = finance_summary(conn)
+    websites = conn.execute("SELECT COUNT(*) FROM websites").fetchone()[0]
+    week_ago = (date.today() - timedelta(days=7)).isoformat()
+    new_leads = conn.execute("SELECT COUNT(*) FROM leads WHERE created_at >= ?", (week_ago,)).fetchone()[0]
+    pending = conn.execute("SELECT COUNT(*) FROM drafts WHERE status='pending'").fetchone()[0]
+    return {
+        "kpis": {
+            "leads": p[0]["count"],
+            "new_leads_week": new_leads,
+            "qualified": p[1]["count"],
+            "websites": websites,
+            "revenue": fin["this_month"]["income"],
+            "revenue_last": fin["last_month"]["income"],
+            "pending_approvals": pending,
+        },
+        "pipeline": p,
+        "agents": rows(conn.execute("SELECT * FROM agents")),
+        "events": rows(conn.execute("SELECT * FROM agent_events ORDER BY id DESC LIMIT 8")),
+    }
+
+
+def simulate_step(conn, rnd=random):
+    """Pretend one piece of work moves between two agents (demo animation)."""
+    frm, to, msg = rnd.choice(HANDOFFS)
+    leads = rows(conn.execute("SELECT business FROM leads ORDER BY RANDOM() LIMIT 1"))
+    text = fill_message(msg, rnd, leads)
+    ts = now()
+    cur = conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                       (frm, to, text, ts))
+    tasks = {
+        "lead_finder": "Researching local businesses", "research": "Verifying new leads",
+        "design": "Designing a brand and layout", "development": "Building website demo",
+        "qa": "Testing a demo website", "sales": "Writing an outreach draft",
+        "account": "Following up with customers", "finance": "Updating the books",
+        "master": "Coordinating today's work",
+    }
+    conn.execute("UPDATE agents SET status='working', task=?, progress=?, updated_at=? WHERE key=?",
+                 (tasks[to], rnd.randint(5, 40), ts, to))
+    conn.execute("UPDATE agents SET tasks_done=tasks_done+1, progress=100, updated_at=? WHERE key=? AND key!='master'",
+                 (ts, frm))
+    # Occasionally put an idle agent back on standby so it doesn't all look busy.
+    if rnd.random() < 0.35:
+        conn.execute("UPDATE agents SET status='standby', task=NULL, progress=0 WHERE key=? AND status='working' AND key NOT IN ('master', ?)",
+                     (frm, to))
+    conn.execute("DELETE FROM agent_events WHERE id < ?", (cur.lastrowid - 300,))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM agent_events WHERE id=?", (cur.lastrowid,)).fetchone())
+
+
+# --------------------------------------------------------------------------
+# Customer website preview (a real page you could show a business owner)
+# --------------------------------------------------------------------------
+
+def render_preview(site, lead):
+    name = escape(site["name"])
+    color = site["color"] if re.fullmatch(r"#[0-9a-fA-F]{6}", site["color"] or "") else "#6366f1"
+    cat = (lead or {}).get("category") or "Bakery"
+    tagline = escape(site["tagline"] or TAGLINES.get(cat, "Proudly serving our neighbors."))
+    services = SERVICES.get(cat, ["Friendly service", "Fair prices", "Local experts"])
+    city = escape((lead or {}).get("city") or "your town")
+    phone = escape((lead or {}).get("phone") or "(555) 000-0000")
+    address = escape((lead or {}).get("address") or "")
+    tpl = site["template"]
+    hero_bg = {
+        "classic": f"linear-gradient(135deg, {color} 0%, {color}cc 60%, #ffffff00 140%)",
+        "bold": f"radial-gradient(circle at 20% 20%, {color}, #111827 75%)",
+        "minimal": "#ffffff",
+    }.get(tpl, color)
+    hero_ink = "#111827" if tpl == "minimal" else "#ffffff"
+    svc = "".join(f"<div class='card'><div class='dot'></div><h3>{escape(s)}</h3>"
+                  f"<p>Quality {escape(s.lower())} from a team that knows {city}.</p></div>" for s in services)
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name}</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;color:#111827;background:#fafafa}}
+nav{{display:flex;justify-content:space-between;align-items:center;padding:18px 6vw;background:{'#fff' if tpl=='minimal' else 'transparent'};position:absolute;left:0;right:0;top:0;color:{hero_ink}}}
+nav b{{font-size:18px}} nav a{{color:inherit;text-decoration:none;margin-left:22px;font-size:14px;opacity:.9}}
+.hero{{min-height:420px;display:flex;flex-direction:column;justify-content:center;padding:120px 6vw 70px;background:{hero_bg};color:{hero_ink}}}
+.hero h1{{font-size:clamp(34px,6vw,60px);margin:0 0 12px;letter-spacing:-.02em}}
+.hero p{{font-size:20px;opacity:.9;margin:0 0 28px;max-width:560px}}
+.btn{{display:inline-block;background:{'#111827' if tpl!='minimal' else color};color:#fff;padding:14px 26px;border-radius:999px;text-decoration:none;font-weight:600;width:max-content}}
+{'.hero{border-bottom:6px solid '+color+'}' if tpl=='minimal' else ''}
+section{{padding:64px 6vw}} h2{{font-size:30px;margin:0 0 26px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px}}
+.card{{background:#fff;border-radius:16px;padding:24px;box-shadow:0 1px 3px #0001,0 8px 24px #0000000a}}
+.card h3{{margin:12px 0 6px}} .card p{{margin:0;color:#4b5563;line-height:1.5}}
+.dot{{width:38px;height:38px;border-radius:12px;background:{color}22;border:2px solid {color}}}
+.contact{{background:{color}10}} .contact p{{font-size:18px;margin:6px 0}}
+footer{{padding:26px 6vw;color:#6b7280;font-size:13px;background:#fff}}
+.badge{{position:fixed;bottom:14px;right:14px;background:#111827;color:#fff;font-size:12px;padding:8px 12px;border-radius:999px;opacity:.85}}
+</style></head><body>
+<nav><b>{name}</b><span><a href="#services">Services</a><a href="#contact">Contact</a></span></nav>
+<div class="hero"><h1>{name}</h1><p>{tagline}</p><a class="btn" href="#contact">Call {phone}</a></div>
+<section id="services"><h2>What we do</h2><div class="grid">{svc}</div></section>
+<section><h2>Why neighbors choose us</h2><div class="grid">
+<div class="card"><h3>Local &amp; trusted</h3><p>Family-run and proudly serving {city}.</p></div>
+<div class="card"><h3>Rated {escape(str((lead or {}).get('rating') or '4.9'))} stars</h3><p>Our customers keep coming back.</p></div>
+<div class="card"><h3>Easy to reach</h3><p>Call, text or stop by. We answer.</p></div></div></section>
+<section id="contact" class="contact"><h2>Visit or call</h2><p>{phone}</p><p>{address}</p></section>
+<footer>&copy; {date.today().year} {name}. Demo website made by your agency.</footer>
+<div class="badge">Preview · not published</div>
+</body></html>"""
+
+
+# --------------------------------------------------------------------------
+# HTTP server
+# --------------------------------------------------------------------------
+
+LEAD_FIELDS = ["business", "category", "city", "contact_name", "phone", "email", "address",
+               "stage", "has_website", "rating", "source", "notes", "monthly_fee"]
+SITE_FIELDS = ["lead_id", "name", "template", "color", "tagline", "status", "qa_score"]
+MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
+        ".ico": "image/x-icon", ".json": "application/json"}
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AgencyCommandCenter/1.0"
+
+    def log_message(self, fmt, *args):  # keep the Terminal quiet
+        pass
+
+    # --- helpers ---
+    def send_json(self, data, status=200):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_html(self, html, status=200):
+        body = html.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n))
+        except json.JSONDecodeError:
+            raise ApiError(400, "Invalid JSON")
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def do_PUT(self):
+        self.route("PUT")
+
+    def do_DELETE(self):
+        self.route("DELETE")
+
+    def route(self, method):
+        url = urlparse(self.path)
+        path = url.path.rstrip("/") or "/"
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        try:
+            if path.startswith("/api/"):
+                with db_lock:
+                    result = self.api(method, path[5:], query)
+                if isinstance(result, tuple):
+                    self.send_json(*result)
+                else:
+                    self.send_json(result)
+            elif method == "GET" and path.startswith("/preview/"):
+                self.preview(path)
+            elif method == "GET":
+                self.static(path)
+            else:
+                raise ApiError(404, "Not found")
+        except ApiError as e:
+            self.send_json({"error": e.message}, e.status)
+        except Exception as e:  # show the problem instead of crashing
+            print("Error:", repr(e))
+            self.send_json({"error": str(e)}, 500)
+
+    def static(self, path):
+        if path == "/":
+            path = "/index.html"
+        target = (STATIC / path.lstrip("/")).resolve()
+        if STATIC not in target.parents or not target.is_file():
+            target = STATIC / "index.html"
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", MIME.get(target.suffix, "application/octet-stream"))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def preview(self, path):
+        m = re.fullmatch(r"/preview/(\d+)", path)
+        if not m:
+            raise ApiError(404, "Not found")
+        with db_lock:
+            site = conn.execute("SELECT * FROM websites WHERE id=?", (int(m.group(1)),)).fetchone()
+            if not site:
+                return self.send_html("<h1>Website not found</h1>", 404)
+            lead = conn.execute("SELECT * FROM leads WHERE id=?", (site["lead_id"],)).fetchone()
+        self.send_html(render_preview(dict(site), dict(lead) if lead else None))
+
+    # --- the API ---
+    def api(self, method, path, q):
+        parts = path.split("/")
+        res, ident = parts[0], (int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None)
+        sub = parts[2] if len(parts) > 2 else None
+
+        if res == "summary" and method == "GET":
+            return summary(conn)
+
+        if res == "leads":
+            if method == "GET" and ident is None:
+                sql, args = "SELECT l.*, (SELECT id FROM websites w WHERE w.lead_id=l.id LIMIT 1) website_id FROM leads l WHERE 1=1", []
+                if q.get("stage"):
+                    sql += " AND stage=?"
+                    args.append(q["stage"])
+                if q.get("q"):
+                    sql += " AND (business LIKE ? OR city LIKE ? OR category LIKE ? OR contact_name LIKE ?)"
+                    args += [f"%{q['q']}%"] * 4
+                sql += " ORDER BY updated_at DESC, id DESC"
+                return rows(conn.execute(sql, args))
+            if method == "GET" and ident and not sub:
+                lead = conn.execute("SELECT * FROM leads WHERE id=?", (ident,)).fetchone()
+                if not lead:
+                    raise ApiError(404, "Lead not found")
+                out = dict(lead)
+                out["activities"] = rows(conn.execute(
+                    "SELECT * FROM activities WHERE lead_id=? ORDER BY created_at DESC, id DESC", (ident,)))
+                out["websites"] = rows(conn.execute("SELECT * FROM websites WHERE lead_id=?", (ident,)))
+                out["drafts"] = rows(conn.execute("SELECT * FROM drafts WHERE lead_id=?", (ident,)))
+                return out
+            if method == "POST" and ident is None:
+                b = self.body()
+                if not (b.get("business") or "").strip():
+                    raise ApiError(400, "Business name is required")
+                b.setdefault("stage", "discovered")
+                b.setdefault("source", "Added by you")
+                cols = [f for f in LEAD_FIELDS if f in b]
+                ts = now()
+                cur = conn.execute(
+                    f"INSERT INTO leads ({','.join(cols)},created_at,updated_at) VALUES ({','.join('?' * len(cols))},?,?)",
+                    [b[c] for c in cols] + [ts, ts])
+                conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                             (cur.lastrowid, "note", "You added this lead.", ts))
+                conn.commit()
+                return dict(conn.execute("SELECT * FROM leads WHERE id=?", (cur.lastrowid,)).fetchone()), 201
+            if method == "PUT" and ident:
+                b = self.body()
+                old = conn.execute("SELECT * FROM leads WHERE id=?", (ident,)).fetchone()
+                if not old:
+                    raise ApiError(404, "Lead not found")
+                if "stage" in b and b["stage"] not in STAGES:
+                    raise ApiError(400, "Unknown stage")
+                cols = [f for f in LEAD_FIELDS if f in b]
+                if cols:
+                    ts = now()
+                    conn.execute(f"UPDATE leads SET {','.join(c + '=?' for c in cols)}, updated_at=? WHERE id=?",
+                                 [b[c] for c in cols] + [ts, ident])
+                    if "stage" in b and b["stage"] != old["stage"]:
+                        conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                                     (ident, "stage", f"Moved from {STAGE_LABELS[old['stage']]} to {STAGE_LABELS[b['stage']]}.", ts))
+                    conn.commit()
+                return dict(conn.execute("SELECT * FROM leads WHERE id=?", (ident,)).fetchone())
+            if method == "DELETE" and ident:
+                conn.execute("DELETE FROM leads WHERE id=?", (ident,))
+                conn.commit()
+                return {"ok": True}
+            if method == "POST" and ident and sub == "activities":
+                b = self.body()
+                text = (b.get("text") or "").strip()
+                if not text:
+                    raise ApiError(400, "Note text is required")
+                ts = now()
+                conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                             (ident, b.get("kind") or "note", text, ts))
+                conn.execute("UPDATE leads SET updated_at=? WHERE id=?", (ts, ident))
+                conn.commit()
+                return {"ok": True}, 201
+
+        if res == "websites":
+            if method == "GET" and ident is None:
+                return rows(conn.execute(
+                    "SELECT w.*, l.business, l.category, l.city, l.stage FROM websites w "
+                    "LEFT JOIN leads l ON l.id=w.lead_id ORDER BY w.updated_at DESC"))
+            if method == "POST" and ident is None:
+                b = self.body()
+                lead = conn.execute("SELECT * FROM leads WHERE id=?", (b.get("lead_id"),)).fetchone() if b.get("lead_id") else None
+                name = (b.get("name") or (lead["business"] if lead else "")).strip()
+                if not name:
+                    raise ApiError(400, "Website name is required")
+                ts = now()
+                cur = conn.execute(
+                    "INSERT INTO websites (lead_id,name,template,color,tagline,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (b.get("lead_id"), name, b.get("template") or "classic", b.get("color") or random.choice(SITE_COLORS),
+                     b.get("tagline") or (TAGLINES.get(lead["category"]) if lead else ""), "draft", ts, ts))
+                if lead:
+                    if STAGES.index(lead["stage"]) < STAGES.index("demo"):
+                        conn.execute("UPDATE leads SET stage='demo', updated_at=? WHERE id=?", (ts, lead["id"]))
+                    conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                                 (lead["id"], "agent", "Demo website created.", ts))
+                conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                             ("design", "development", f"Layout and colors ready for {name}", ts))
+                conn.commit()
+                return dict(conn.execute("SELECT * FROM websites WHERE id=?", (cur.lastrowid,)).fetchone()), 201
+            if method == "PUT" and ident:
+                b = self.body()
+                cols = [f for f in SITE_FIELDS if f in b]
+                if cols:
+                    conn.execute(f"UPDATE websites SET {','.join(c + '=?' for c in cols)}, updated_at=? WHERE id=?",
+                                 [b[c] for c in cols] + [now(), ident])
+                    conn.commit()
+                return dict(conn.execute("SELECT * FROM websites WHERE id=?", (ident,)).fetchone())
+            if method == "DELETE" and ident:
+                conn.execute("DELETE FROM websites WHERE id=?", (ident,))
+                conn.commit()
+                return {"ok": True}
+
+        if res == "drafts":
+            if method == "GET":
+                return rows(conn.execute(
+                    "SELECT d.*, l.business, l.email, l.contact_name FROM drafts d LEFT JOIN leads l ON l.id=d.lead_id "
+                    "ORDER BY d.status='pending' DESC, d.id DESC"))
+            if method == "PUT" and ident:
+                b = self.body()
+                d = conn.execute("SELECT * FROM drafts WHERE id=?", (ident,)).fetchone()
+                if not d:
+                    raise ApiError(404, "Draft not found")
+                status = b.get("status", d["status"])
+                if status not in ("pending", "approved", "rejected"):
+                    raise ApiError(400, "Unknown status")
+                conn.execute("UPDATE drafts SET status=?, subject=?, body=? WHERE id=?",
+                             (status, b.get("subject", d["subject"]), b.get("body", d["body"]), ident))
+                ts = now()
+                if status == "approved" and d["status"] != "approved":
+                    conn.execute("UPDATE leads SET stage='contacted', updated_at=? WHERE id=? AND stage IN ('discovered','qualified','demo')",
+                                 (ts, d["lead_id"]))
+                    conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                                 (d["lead_id"], "email", "You approved the outreach email.", ts))
+                    conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                                 ("master", "sales", "CEO approved an outreach email", ts))
+                pending = conn.execute("SELECT COUNT(*) FROM drafts WHERE status='pending'").fetchone()[0]
+                if pending == 0:
+                    conn.execute("UPDATE agents SET status='standby', task=NULL, progress=0 WHERE key='sales' AND status='awaiting_approval'")
+                conn.commit()
+                return dict(conn.execute("SELECT * FROM drafts WHERE id=?", (ident,)).fetchone())
+
+        if res == "agents":
+            if method == "GET" and ident is None and not parts[1:]:
+                return rows(conn.execute("SELECT * FROM agents"))
+            if method == "POST" and len(parts) > 1 and parts[1] == "simulate":
+                return simulate_step(conn)
+            if method == "PUT" and len(parts) > 1:
+                key = parts[1]
+                b = self.body()
+                if b.get("status") not in ("working", "standby", "awaiting_approval", "paused"):
+                    raise ApiError(400, "Unknown status")
+                task = b.get("task")
+                if b["status"] == "working" and not task:
+                    task = "Activated by you"
+                conn.execute("UPDATE agents SET status=?, task=?, progress=?, updated_at=? WHERE key=?",
+                             (b["status"], task if b["status"] != "standby" else None,
+                              5 if b["status"] == "working" else 0, now(), key))
+                if b["status"] == "working" and key != "master":
+                    conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
+                                 ("master", key, "Activated on your request", now()))
+                conn.commit()
+                return dict(conn.execute("SELECT * FROM agents WHERE key=?", (key,)).fetchone())
+
+        if res == "events" and method == "GET":
+            after = int(q.get("after") or 0)
+            return rows(conn.execute("SELECT * FROM agent_events WHERE id>? ORDER BY id DESC LIMIT 40", (after,)))
+
+        if res == "finance" and method == "GET":
+            out = finance_summary(conn)
+            out["transactions"] = rows(conn.execute(
+                "SELECT t.*, l.business FROM transactions t LEFT JOIN leads l ON l.id=t.lead_id ORDER BY date DESC, id DESC"))
+            return out
+
+        if res == "transactions":
+            if method == "POST":
+                b = self.body()
+                try:
+                    amount = float(b.get("amount"))
+                except (TypeError, ValueError):
+                    raise ApiError(400, "Amount must be a number")
+                if b.get("kind") not in ("income", "expense") or amount <= 0:
+                    raise ApiError(400, "Pick income or expense and a positive amount")
+                d = b.get("date") or date.today().isoformat()
+                cur = conn.execute("INSERT INTO transactions (kind,category,description,amount,date,lead_id) VALUES (?,?,?,?,?,?)",
+                                   (b["kind"], b.get("category") or "Other", b.get("description") or "", amount, d, b.get("lead_id")))
+                conn.commit()
+                return {"id": cur.lastrowid}, 201
+            if method == "DELETE" and ident:
+                conn.execute("DELETE FROM transactions WHERE id=?", (ident,))
+                conn.commit()
+                return {"ok": True}
+
+        raise ApiError(404, "Not found")
+
+
+conn = None
+
+
+def main():
+    global conn
+    reset = "--reset" in sys.argv
+    port = PORT
+    for a in sys.argv[1:]:
+        if a.startswith("--port="):
+            port = int(a.split("=", 1)[1])
+    conn = init_db(reset=reset)
+    server = ThreadingHTTPServer((HOST, port), Handler)
+    url = f"http://localhost:{port}"
+    print(f"\n  Agency Command Center is running at {url}")
+    print("  Press Control+C to stop.\n")
+    if "--no-browser" not in sys.argv:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped. See you soon!")
+
+
+if __name__ == "__main__":
+    main()
