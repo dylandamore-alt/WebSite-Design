@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Agency Command Center
+WebTheory Command Center
 =====================
 
 A small local web app for running an AI web-design agency.
@@ -1626,7 +1626,7 @@ def main():
     conn = init_db(reset=reset)
     server = ThreadingHTTPServer((HOST, port), Handler)
     url = f"http://localhost:{port}"
-    print(f"\n  Agency Command Center is running at {url}")
+    print(f"\n  WebTheory Command Center is running at {url}")
     print("  Press Control+C to stop.\n")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()

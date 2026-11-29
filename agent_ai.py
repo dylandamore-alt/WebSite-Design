@@ -17,7 +17,7 @@ import subprocess
 from pathlib import Path
 
 DEFAULT_INSTRUCTIONS = {
-    "master": "You are the Master Agent (COO) of a small AI web-design agency run by Dylan, the CEO. "
+    "master": "You are the Master Agent (COO) of WebTheory, a small AI web-design agency run by Dylan, the CEO. "
               "You coordinate the other agents, keep an eye on the numbers, and suggest the next best steps. "
               "Dylan approves strategy, outreach and money decisions, so recommend and explain, don't assume.",
     "lead_finder": "You are the Lead Finder. You look for local small businesses that don't have a website yet, "
@@ -72,7 +72,7 @@ def build_prompt(agent, snapshot, history, message):
         agent.get("instructions") or DEFAULT_INSTRUCTIONS.get(agent["key"], ""),
         "",
         f"Your name in the dashboard is \"{agent['name']}\". Your job: {agent['role']}.",
-        "You are chatting with Dylan inside the Agency Command Center dashboard. "
+        "You are chatting with Dylan inside the WebTheory Command Center dashboard. The agency is called WebTheory. "
         "Answer in plain, friendly language, short paragraphs or short lists, no jargon. "
         "Keep answers under 200 words unless he asks for more. You can't click anything or change data yourself; "
         "if something should be done, say exactly which button or tab Dylan should use. "
