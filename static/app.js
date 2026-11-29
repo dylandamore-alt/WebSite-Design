@@ -1387,7 +1387,6 @@
         <div class="toolbar">
           <button class="btn glow" id="huntArea" title="The Lead Finder searches this area for businesses with no website">🔎 Find leads in this area</button>
           <button class="btn" id="addOnMap" title="Click the map where the business is">＋ Add a lead on the map</button>
-          <button class="btn" id="useArea" title="Save what you're looking at as a place">📍 Search this map area</button>
         </div>
       </div>
       <div class="map-banner" id="mapBanner" hidden><span id="mapBannerText"></span><button class="btn small" id="mapBannerCancel">Cancel</button></div>
@@ -1488,7 +1487,6 @@
         <div class="pop-actions">
           <button class="btn small primary" data-act="hunt-here" data-lat="${ll.lat}" data-lng="${ll.lng}">🔎 Find businesses around here</button>
           <button class="btn small" data-act="add-here" data-lat="${ll.lat}" data-lng="${ll.lng}">＋ Add a lead here</button>
-          <button class="btn small" data-act="search-here" data-lat="${ll.lat}" data-lng="${ll.lng}">📍 Search around here</button>
           ${a ? `<button class="btn small" data-act="all-areas">Show all areas</button>` : ""}
         </div></div>`).openOn(map);
     }
@@ -1515,7 +1513,6 @@
         await loadLocations(); route();
       } else if (act === "add-here") { map.closePopup(); leadForm(null, () => route(), { lat: +b.dataset.lat, lng: +b.dataset.lng }); }
       else if (act === "hunt-here") { map.closePopup(); findLeads($("#huntArea"), { lat: +b.dataset.lat, lng: +b.dataset.lng, radius: 3, text: "" }); }
-      else if (act === "search-here") { map.closePopup(); saveArea(L.latLng(+b.dataset.lat, +b.dataset.lng)); }
       else if (act === "all-areas") { map.closePopup(); state.mapView = null; switchLocation(null); }
     });
     $("#leadMap").addEventListener("change", async (e) => {
@@ -1605,25 +1602,6 @@
     // ----- header controls -----
     $("#mapPlace").addEventListener("click", async (e) => { e.stopPropagation(); await loadLocations(); toggleLocPop(true); });
     $("#mapRadius")?.addEventListener("click", async (e) => { e.stopPropagation(); await loadLocations(); toggleLocPop(true); setTimeout(() => $("#locRange")?.focus(), 50); });
-    function saveArea(c) {
-      const b = map.getBounds();
-      const r = Math.max(1, Math.min(100, Math.round(map.distance(map.getCenter(), [b.getNorth(), map.getCenter().lng]) / MI)));
-      formModal({
-        title: "Search this area",
-        fields: [
-          { name: "name", label: "Name for this place", value: "Map area", required: true },
-          { name: "radius", label: "Range (miles)", type: "number", value: r },
-        ],
-        submit: "Save and switch",
-        onSubmit: async (d) => {
-          const w = L.latLng(c.lat, c.lng).wrap();
-          await api("POST", "locations", { lat: w.lat, lng: w.lng, name: d.name, radius: +d.radius || r });
-          toast("Now searching " + d.name); state.mapView = null;
-          await loadLocations(); route();
-        },
-      });
-    }
-    $("#useArea").addEventListener("click", () => saveArea(map.getCenter()));
     $("#huntArea").addEventListener("click", (e) => findLeads(e.currentTarget));
   }
 
