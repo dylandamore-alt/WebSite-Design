@@ -568,6 +568,12 @@ LEAD_NOUNS = re.compile(r"\b(leads?|business(?:es)?|clients?|customers?|compan(?
 MORE_WORDS = re.compile(r"^\W*(?:ok(?:ay)?|yes|yeah|sure|please|go|great|cool|nice)?[\s,!.]*(?:find|get|show|give me|search|look for)?\s*(?:me\s+)?(?:some\s+)?(?:more|again|another batch|next batch|keep going|next \d+)\b", re.I)
 
 
+def last_goal():
+    with db_lock:
+        r = conn.execute("SELECT value FROM settings WHERE key='email_goal'").fetchone()
+    return r["value"] if r and r["value"] else None
+
+
 def last_hunt():
     with db_lock:
         r = conn.execute("SELECT value FROM settings WHERE key='last_hunt'").fetchone()
@@ -580,7 +586,9 @@ def wants_more(text):
 
 # Demo leads are made up, so the Research Agent skips them (no point spending Pro usage on them).
 NOT_DEMO = " AND NOT (l.osm_id IS NULL AND l.source IN (%s))" % ",".join("'%s'" % x for x in SOURCES)
-RESEARCH_WORDS = re.compile(r"\b(research|look\s+(?:them|it|this|these|those)\s+up|(?:more\s+)?(?:info|information|details)\s+(?:on|about|for)\s+(?:the|my|these|those|them|all|each))\b", re.I)
+EMAIL_GOAL_WORDS = re.compile(r"\b(?:that\s+have|having|with)\s+(?:an?\s+|their\s+)?e-?mails?(?:\s+address(?:es)?)?\b", re.I)
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+RESEARCH_WORDS = re.compile(r"\b(research|(?:find|get|look\s+for|search\s+for)\s+(?:their\s+|the\s+|more\s+|missing\s+)?e-?mails?|look\s+(?:them|it|this|these|those)\s+up|(?:more\s+)?(?:info|information|details)\s+(?:on|about|for)\s+(?:the|my|these|those|them|all|each))\b", re.I)
 
 
 def wants_leads(text):
@@ -623,6 +631,7 @@ def agent_note(frm, to, message):
 def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
     """The Master Agent sends the Lead Finder out: search the area, save new businesses, report back."""
     text = text or ""
+    spot = lat is not None  # searching around a clicked map spot instead of the whole area
     if lat is None and wants_more(text) and not LEAD_NOUNS.search(text) and not lead_finder.tags_for(text):
         text = last_hunt()  # "find more" repeats the last search; already-saved businesses are skipped
         text = re.sub(r"\b(?:in|near|around|by)\s+[^.?!;]*?(?=\s*(?:within\b|$|[.?!;]))", "", text)  # stay in the current area
@@ -664,6 +673,14 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
 
     tags = lead_finder.tags_for(text)
     what = (lead_finder.describe(tags) + " businesses") if tags else "local businesses"
+    if not spot and EMAIL_GOAL_WORDS.search(text):  # "find 10 leads with emails": keep going until we have them
+        with db_lock:
+            have = emails_in_area()
+            goal = json.loads((conn.execute("SELECT value FROM settings WHERE key='email_goal'").fetchone() or {"value": "null"})["value"] or "null")
+            if not goal or not MORE_WORDS.search(text):
+                goal = {"target": want if nm else 10, "start": have, "rounds": 0, "text": re.sub(EMAIL_GOAL_WORDS, "", text)}
+                conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('email_goal',?)", (json.dumps(goal),))
+                conn.commit()
     with db_lock:
         agent_note("master", "lead_finder", f"Find {what} without a website near {area_name}")
         conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key='lead_finder'",
@@ -730,7 +747,9 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
                    f"and {with_phone} of them {'has' if with_phone == 1 else 'have'} a phone number. They're pinned on the [Map](#map) now and saved in [Leads](#leads).{capped}\n\n"
                    + "\n".join(lines)
                    + (f"\n…and {len(added) - 10} more on the map." if len(added) > 10 else "")
-                   + "\n\nThe **Research Agent** is now looking each one up on the web (owner, phone, email, hours, reviews, social pages) and adds what it finds to the lead. "
+                   + "\n\nThe **Research Agent** is now hunting for each one's **email** first (Facebook, Instagram, Yelp, BBB, directories), plus owner, phone, hours and reviews. "
+                   + (f"I'll keep finding more businesses until {json.loads(goal_row)['target']} of them have an email. " if (goal_row := last_goal()) else "")
+                   + "Only emails it actually sees online are saved, never guesses. "
                    "Click a pin on the [Map](#map) to see the details. Or say \"find more\" for the next batch.")
     if added:
         queue_research([f["id"] for f in added])
@@ -813,6 +832,8 @@ def research_worker():
                     conn.execute("UPDATE agents SET status='standby', task=?, updated_at=? WHERE key='research'",
                                  ("All new leads researched", now()))
                 conn.commit()
+            if not left and research_q.empty():
+                threading.Thread(target=check_email_goal, daemon=True).start()
 
 
 def research_one(lead):
@@ -838,6 +859,11 @@ def research_one(lead):
     clean = lambda v: v.strip() if isinstance(v, str) and v.strip() and v.strip().lower() not in ("null", "none", "unknown", "n/a") else None
     fill = {"phone": "phone", "email": "email", "address": "address", "city": "city", "contact_name": "contact_name",
             "description": "description", "hours": "hours"}
+    em = clean(found.get("email"))
+    if em and not EMAIL_RE.fullmatch(em):
+        found["email"] = None  # not a real email address
+    elif em:
+        found["email"] = em.lower()
     for src, col in fill.items():
         v = clean(found.get(src))
         if v and not (updates.get(col) or lead.get(col)):
@@ -856,7 +882,7 @@ def research_one(lead):
     site = clean(found.get("website"))
     if site:
         updates["has_website"] = 1
-    web = {k: found.get(k) for k in ("website", "owner", "postcode", "review_count", "review_summary", "facebook",
+    web = {k: found.get(k) for k in ("website", "email_source", "owner", "postcode", "review_count", "review_summary", "facebook",
                                      "instagram", "yelp", "google_maps", "year_founded", "employees", "sales_notes",
                                      "sources", "confidence") if found.get(k) not in (None, "", [])}
     details["web_research"] = web
@@ -869,7 +895,11 @@ def research_one(lead):
         got = [n for n, k in (("phone", "phone"), ("email", "email"), ("address", "address"), ("owner/contact", "contact_name"),
                               ("hours", "hours"), ("description", "description"), ("services", "services"), ("rating", "rating")) if k in updates]
         extra = [n for n in ("facebook", "instagram", "yelp", "review_summary") if web.get(n)]
-        text = "Research Agent looked this business up. " + (
+        email_now = updates.get("email") or lead.get("email")
+        details["email_status"] = "found" if email_now else "not_found"
+        conn.execute("UPDATE leads SET details=? WHERE id=?", (json.dumps(details), lead["id"]))
+        text = ("✉️ Email found: " + email_now + ". " if updates.get("email") else
+                "" if email_now else "No public email found yet. ") + "Research Agent looked this business up. " + (
             f"Added: {', '.join(got + [x.replace('_', ' ') for x in extra])}." if got or extra else "Nothing new found online.")
         if site:
             text += f" ⚠️ It already seems to have a website: {site}"
@@ -913,6 +943,43 @@ def lead_full(r):
 def research_status_unlocked():
     counts = {r["s"]: r["n"] for r in conn.execute("SELECT coalesce(research_status,'') s, COUNT(*) n FROM leads GROUP BY 1")}
     return {"researched": counts.get("done", 0), "waiting": counts.get("queued", 0) + counts.get("running", 0)}
+
+
+
+def emails_in_area():
+    """How many real (non-demo) leads in the current area have an email. Call with db_lock held."""
+    where, args = area_filter(conn, "l")
+    return conn.execute("SELECT COUNT(*) FROM leads l WHERE coalesce(l.email,'')!=''" + NOT_DEMO + where, args).fetchone()[0]
+
+
+def check_email_goal():
+    """When research runs dry, keep finding businesses until the email goal is met (up to 4 extra rounds)."""
+    with db_lock:
+        r = conn.execute("SELECT value FROM settings WHERE key='email_goal'").fetchone()
+        goal = json.loads(r["value"]) if r and r["value"] else None
+        if not goal:
+            return
+        got = emails_in_area() - goal["start"]
+        if got >= goal["target"] or goal["rounds"] >= 4:
+            agent_note("research", "master", f"Email goal: found {got} new leads with an email" +
+                       ("" if got >= goal["target"] else f" (wanted {goal['target']}; try another area or business type)"))
+            conn.execute("DELETE FROM settings WHERE key='email_goal'")
+            conn.commit()
+            return
+        goal["rounds"] += 1
+        conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('email_goal',?)", (json.dumps(goal),))
+        agent_note("master", "lead_finder", f"Only {got} of {goal['target']} leads have an email so far. Finding more businesses.")
+        conn.commit()
+    try:
+        out = hunt_leads("find more " + goal.get("text", ""), want=20)
+    except Exception as e:
+        out = {"found": 0}
+        research_state["last_error"] = "Couldn't find more businesses: " + str(getattr(e, "message", e))[:150]
+    if not out.get("found"):  # nothing new nearby: stop instead of waiting forever
+        with db_lock:
+            agent_note("research", "master", f"Email goal: no more new businesses nearby. Try a bigger range or another area.")
+            conn.execute("DELETE FROM settings WHERE key='email_goal'")
+            conn.commit()
 
 
 def reset_data(conn, mode):
@@ -1300,8 +1367,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not ids:  # everything in the current area that hasn't been researched yet
                     with db_lock:
                         where, args = area_filter(conn, "l")
+                        extra = (" OR (l.research_status='done' AND coalesce(l.email,'')='')" if b.get("missing_email") else "")
                         ids = [r["id"] for r in conn.execute(
-                            "SELECT l.id FROM leads l WHERE coalesce(l.research_status,'') IN ('','failed','paused')" + NOT_DEMO + where, args)]
+                            "SELECT l.id FROM leads l WHERE (coalesce(l.research_status,'') IN ('','failed','paused')" + extra + ")"
+                            + NOT_DEMO + where, args)]
                 research_state["last_error"] = None
                 queue_research(ids)
                 return {"queued": len(ids), **research_status()}
@@ -1348,7 +1417,8 @@ class Handler(BaseHTTPRequestHandler):
                         if not named:
                             where, args = area_filter(conn, "l")
                             named = [r["id"] for r in conn.execute(
-                                "SELECT l.id FROM leads l WHERE coalesce(l.research_status,'') IN ('','failed','paused')" + NOT_DEMO + where, args)]
+                                "SELECT l.id FROM leads l WHERE (coalesce(l.research_status,'') IN ('','failed','paused') OR coalesce(l.email,'')='')"
+                                " AND coalesce(l.research_status,'') NOT IN ('queued','running')" + NOT_DEMO + where, args)]
                         agent_note(key if key != "research" else "master", "research", f"Look up full details for {len(named)} businesses")
                         conn.commit()
                     research_state["last_error"] = None
@@ -1358,7 +1428,7 @@ class Handler(BaseHTTPRequestHandler):
                              "owner, phone, email, address, hours, services, reviews and social pages. Each lead fills in as it finishes, "
                              "and you'll see it in the lead's **Business info** on the [Map](#map) or in [Leads](#leads). "
                              "This uses your Claude Pro limits, about one search session per business."
-                             if named else "Every business in your area has already been researched. Ask me about any of them by name.")
+                             if named else "Every business in your area already has an email or is being looked up right now. Ask me about any of them by name.")
                     with db_lock:
                         cur = conn.execute("INSERT INTO chat_messages (agent_key,role,text,created_at) VALUES (?,?,?,?)",
                                            (key, "assistant", reply, now()))

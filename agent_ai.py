@@ -140,13 +140,22 @@ Known city: {city}
 Known phone: {phone}
 Map position: {lat}, {lng}
 
+MOST IMPORTANT: find a real email address for this business. We can only reach them by email.
+Look hard, in this order: their Facebook page (About / Contact info / Intro), Instagram bio and
+contact button, Google Business listing, Yelp, BBB, Nextdoor, the local chamber of commerce member
+directory, Yellow Pages / Manta / MapQuest / Bizapedia-style directories, their state business
+registration, booking pages (Vagaro, StyleSeat, Square, Fresha, Booksy), menus or flyers, and news
+articles. Also check the owner's name on LinkedIn or the business filings. Search for things like
+"{business}" {city} email, "{business}" "@gmail.com", "{business}" contact.
+Only report an email you actually saw written on a page. Never build or guess one (no info@... guesses).
+
 Rules:
 - Only report facts you actually found. Use null when you don't know. Never guess or invent.
 - Make sure it's the same business (same name AND same town).
 - "website" is their own website if one exists (not Facebook/Yelp pages).
 
 Answer with ONLY one JSON object, no other text, with these keys:
-{{"website": str|null, "phone": str|null, "email": str|null, "address": str|null, "city": str|null,
+{{"website": str|null, "phone": str|null, "email": str|null, "email_source": str|null (the page URL where you saw the email), "address": str|null, "city": str|null,
  "postcode": str|null, "owner": str|null, "contact_name": str|null,
  "hours": "Mon: 9:00-17:00\\nTue: ..." or null (one line per day, 24h times, "Closed" if closed),
  "description": str|null (2-3 factual sentences about the business),

@@ -327,6 +327,7 @@
           <div class="chips" id="stageChips">
             ${[["", "All"], ...STAGES].map(([k, l]) => `<button class="chip ${state.leadFilter.stage === k ? "active" : ""}" data-stage="${k}">${l}<span class="n">${counts[k] || 0}</span></button>`).join("")}
           </div>
+          <button class="chip email ${state.emailOnly ? "active" : ""}" id="leadEmailOnly" title="Show only businesses with an email (or still being looked up)">✉️ With email only<span class="n">${all.filter((l) => l.email).length}</span></button>
           <input class="input" id="leadSearch" placeholder="Search name, city, type…" value="${esc(state.leadFilter.q)}" style="width:240px">
         </div>
         <div class="table-wrap"><table>
@@ -337,13 +338,13 @@
 
     const paint = () => {
       const q = state.leadFilter.q.toLowerCase();
-      const list = all.filter((l) => (!state.leadFilter.stage || l.stage === state.leadFilter.stage) &&
+      const list = all.filter((l) => (!state.leadFilter.stage || l.stage === state.leadFilter.stage) && keepForEmail(l) &&
         (!q || [l.business, l.city, l.category, l.contact_name].some((v) => (v || "").toLowerCase().includes(q))));
       $("#leadRows").innerHTML = list.length ? list.map((l) => `
         <tr class="clickable" data-id="${l.id}">
           <td><div class="strong">${esc(l.business)}</div><div class="sub">${esc(l.category)}</div></td>
           <td class="hide-sm">${esc(l.city)}${l.distance != null ? `<div class="sub">${miles(l.distance)} away</div>` : ""}</td>
-          <td class="hide-sm"><div>${esc(l.contact_name)}</div><div class="sub">${esc(l.phone)}</div></td>
+          <td class="hide-sm"><div>${esc(l.contact_name)}</div><div class="sub">${esc(l.phone)}</div>${emailTag(l)}</td>
           <td>${badge(l.stage, STAGE_LABEL[l.stage])}</td>
           <td class="hide-sm">${l.rating ? "★ " + l.rating : "–"}</td>
           <td class="hide-sm muted">${timeAgo(l.created_at)}</td>
@@ -366,6 +367,7 @@
       paint();
     }));
     $("#leadSearch").addEventListener("input", (e) => { state.leadFilter.q = e.target.value; paint(); });
+    $("#leadEmailOnly").addEventListener("click", (e) => { setEmailOnly(!state.emailOnly); e.currentTarget.classList.toggle("active", state.emailOnly); paint(); });
     $("#addLead").addEventListener("click", () => leadForm(null, () => route()));
   }
 
@@ -418,6 +420,15 @@
 
 
   // ---------- business info (from the map listing + the Research Agent) ----------
+  // Email status: we can only reach businesses by email, so this shows everywhere.
+  state.emailOnly = true;
+  try { state.emailOnly = localStorage.getItem("acc-email-only") !== "off"; } catch (e) { /* storage unavailable */ }
+  const setEmailOnly = (on) => { state.emailOnly = on; try { localStorage.setItem("acc-email-only", on ? "on" : "off"); } catch (e) { /* ignore */ } };
+  const lookingForEmail = (l) => !l.email && ["queued", "running"].includes(l.research_status);
+  const keepForEmail = (l) => !state.emailOnly || !!l.email || lookingForEmail(l);
+  const emailTag = (l) => l.email ? `<span class="em yes" title="${esc(l.email)}">✉️ ${esc(l.email)}</span>`
+    : lookingForEmail(l) ? `<span class="em wait">🔍 finding email…</span>`
+    : `<span class="em no">no email yet</span>`;
   const RESEARCH_LABEL = { queued: "⏳ Waiting for the Research Agent", running: "🔍 Research Agent is looking this up…", done: "✓ Researched", failed: "⚠️ Research didn't work last time", paused: "⏸ Research paused (Claude Pro limit)" };
   function leadDetails(l) { try { return JSON.parse(l.details || "{}") || {}; } catch (e) { return {}; } }
   const linkOut = (url, label) => url ? `<a href="${esc(/^https?:/i.test(url) ? url : "https://" + url)}" target="_blank" rel="noopener">${esc(label || url)}</a>` : "";
@@ -479,7 +490,7 @@
       <dl class="kv">
         <dt>Contact</dt><dd>${esc(l.contact_name || "–")}</dd>
         <dt>Phone</dt><dd>${esc(l.phone || "–")}</dd>
-        <dt>Email</dt><dd>${l.email ? `<a href="mailto:${esc(l.email)}">${esc(l.email)}</a>` : "<span class='muted'>Not found yet</span>"}</dd>
+        <dt>Email</dt><dd>${l.email ? `<a href="mailto:${esc(l.email)}">${esc(l.email)}</a>${leadDetails(l).web_research?.email_source ? ` <span class="muted" style="font-size:12px">(found on ${linkOut(leadDetails(l).web_research.email_source, (leadDetails(l).web_research.email_source.match(/\/\/(?:www\.)?([^/]+)/) || [])[1] || "source")})</span>` : ""}` : lookingForEmail(l) ? "<span class='muted'>🔍 The Research Agent is looking for it…</span>" : "<span class='muted'>Not found yet. Click <b>Research again</b> below to keep looking.</span>"}</dd>
         <dt>Address</dt><dd>${esc(l.address || "–")}</dd>
         <dt>Rating</dt><dd>${l.rating ? "★ " + l.rating : "–"}</dd>
         <dt>Found on</dt><dd>${esc(l.source || "–")}</dd>
@@ -1431,7 +1442,7 @@
     const placed = leads.filter((l) => l.lat != null && l.lng != null);
     const unplaced = leads.filter((l) => l.lat == null || l.lng == null);
     const inArea = (l) => !a || (l.distance != null && l.distance <= a.radius);
-    const shown = (l) => !state.mapHidden.has(l.stage);
+    const shown = (l) => !state.mapHidden.has(l.stage) && keepForEmail(l);
     let placing = null; // {kind:"new"} or {kind:"lead", id}
 
     view.innerHTML = `
@@ -1440,7 +1451,7 @@
           ? `Businesses within <button class="linkish" id="mapRadius">${Math.round(a.radius)} miles</button> of <button class="linkish" id="mapPlace">${esc(a.name)}</button>. Click anything on the map.`
           : `Every business the agents found. <button class="linkish" id="mapPlace">Pick an area</button> to focus on one place.`}</p></div>
         <div class="toolbar">
-          <button class="btn" id="researchAll" title="The Research Agent looks up every business in this area on the web">🔍 Research all</button>
+          <button class="btn" id="researchAll" title="The Research Agent looks for an email (and other details) for every business here that's missing one">✉️ Find emails</button>
           <button class="btn glow" id="huntArea" title="The Lead Finder searches this area for businesses with no website">🔎 Find leads in this area</button>
           <button class="btn" id="addOnMap" title="Click the map where the business is">＋ Add a lead on the map</button>
         </div>
@@ -1472,7 +1483,11 @@
 
     // ----- dots -----
     const markers = {};
-    const dotStyle = (l) => ({ radius: inArea(l) ? 8 : 5, weight: 2, color: "#fff", fillColor: STAGE_COLOR[l.stage] || "#64748b", fillOpacity: inArea(l) ? 0.95 : 0.4 });
+    // Filled dot = has an email. Hollow ring = no email yet.
+    const dotStyle = (l) => {
+      const c = STAGE_COLOR[l.stage] || "#64748b", has = !!l.email;
+      return { radius: inArea(l) ? 8 : 5, weight: has ? 2 : 3, color: has ? "#fff" : c, fillColor: has ? c : "#fff", fillOpacity: inArea(l) ? 0.95 : 0.4 };
+    };
     const leadPopup = (l) => `<div class="map-pop" data-lead-pop="${l.id}">
         <b class="pop-title">${esc(l.business)}</b>
         <div class="muted">${esc(where(l))}${l.distance != null && a ? ` · ${miles(l.distance)} away` : ""}</div>
@@ -1480,7 +1495,7 @@
         <label class="pop-stage">Stage <select class="input mini" data-act="stage">${STAGES.map(([k, v]) => `<option value="${k}" ${l.stage === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
         <div class="pop-links">
           ${l.phone ? `<a href="tel:${esc(l.phone)}">📞 ${esc(l.phone)}</a>` : ""}
-          ${l.email ? `<a href="mailto:${esc(l.email)}">✉️ Email</a>` : ""}
+          ${l.email ? `<a href="mailto:${esc(l.email)}">✉️ ${esc(l.email)}</a>` : `<span class="muted">✉️ ${lookingForEmail(l) ? "finding email…" : "no email yet"}</span>`}
           <a href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}" target="_blank" rel="noopener">🧭 Directions</a>
         </div>
         <div class="pop-research ${esc(l.research_status || "")}">${esc(RESEARCH_LABEL[l.research_status] || "Not researched yet")}${leadDetails(l).web_research?.website ? " · ⚠️ may already have a website" : ""}</div>
@@ -1630,7 +1645,8 @@
       const counts = {};
       placed.filter(inArea).forEach((l) => (counts[l.stage] = (counts[l.stage] || 0) + 1));
       $("#mapLegend").innerHTML = STAGES.map(([k, lab]) => `<button class="leg ${state.mapHidden.has(k) ? "off" : ""}" data-stage="${k}" title="Click to ${state.mapHidden.has(k) ? "show" : "hide"} ${lab}"><i style="background:${STAGE_COLOR[k]}"></i>${lab}<span class="n">${counts[k] || 0}</span></button>`).join("")
-        + (unplaced.length ? `<button class="leg warn" id="showUnplaced">⚠️ ${unplaced.length} not on the map yet</button>` : "");
+        + (unplaced.length ? `<button class="leg warn" id="showUnplaced">⚠️ ${unplaced.length} not on the map yet</button>` : "")
+        + `<button class="leg email ${state.emailOnly ? "on" : ""}" id="emailOnly" title="Show only businesses with an email (or still being looked up)">✉️ With email only<span class="n">${placed.filter((l) => inArea(l) && l.email).length}</span></button>`;
       $$("#mapLegend [data-stage]").forEach((b) => b.addEventListener("click", () => {
         const k = b.dataset.stage;
         state.mapHidden.has(k) ? state.mapHidden.delete(k) : state.mapHidden.add(k);
@@ -1638,16 +1654,22 @@
         paintSide();
       }));
       $("#showUnplaced")?.addEventListener("click", showUnplaced);
+      $("#emailOnly").addEventListener("click", () => {
+        setEmailOnly(!state.emailOnly);
+        placed.forEach((l) => (shown(l) ? markers[l.id].addTo(map) : markers[l.id].remove()));
+        paintSide();
+      });
 
-      const list = placed.filter((l) => inArea(l) && shown(l)).sort((x, y) => (x.distance ?? 0) - (y.distance ?? 0) || x.business.localeCompare(y.business));
+      const list = placed.filter((l) => inArea(l) && shown(l))
+        .sort((x, y) => (!!y.email - !!x.email) || (x.distance ?? 0) - (y.distance ?? 0) || x.business.localeCompare(y.business));  // emails first
       $("#mapListHead").innerHTML = `${a ? "In range" : "All leads"} <span class="muted">(${list.length})</span>`;
       $("#mapList").innerHTML = list.length ? list.map((l) => `
         <div class="map-item" data-lead="${l.id}" role="button" tabindex="0" title="Show on the map">
           <i style="background:${STAGE_COLOR[l.stage] || "#64748b"}"></i>
-          <span class="nm"><b>${esc(l.business)}</b><small>${esc(where(l))}</small></span>
+          <span class="nm"><b>${esc(l.business)}</b><small>${esc(where(l))}</small>${emailTag(l)}</span>
           <span class="ds">${l.distance != null && a ? miles(l.distance) : esc(STAGE_LABEL[l.stage] || "")}</span>
           <button class="btn small ghost" data-open="${l.id}" title="Open ${esc(l.business)}">Open ›</button>
-        </div>`).join("") : `<div class="empty">Nothing to show here.<br>${a ? `<button class="linkish" id="widen">Make the range bigger</button>` : ""}${state.mapHidden.size ? ` <button class="linkish" id="showAllStages">Show every stage</button>` : ""}</div>`;
+        </div>`).join("") : `<div class="empty">Nothing to show here.${state.emailOnly ? `<br>No emails found yet in this area. <button class="linkish" id="findEmails">Look for emails</button> or <button class="linkish" id="showNoEmail">show businesses without one</button>.` : ""}<br>${a ? `<button class="linkish" id="widen">Make the range bigger</button>` : ""}${state.mapHidden.size ? ` <button class="linkish" id="showAllStages">Show every stage</button>` : ""}</div>`;
       $$("#mapList .map-item").forEach((r) => {
         const go = () => {
           const m = markers[r.dataset.lead];
@@ -1662,6 +1684,8 @@
       });
       $$("#mapList [data-open]").forEach((b) => b.addEventListener("click", () => showLead(+b.dataset.open, () => route())));
       $("#widen")?.addEventListener("click", async () => { await api("PUT", "locations/" + a.id, { radius: Math.min(250, Math.round(a.radius) + 25) }); state.mapView = null; await loadLocations(); route(); });
+      $("#showNoEmail")?.addEventListener("click", () => $("#emailOnly").click());
+      $("#findEmails")?.addEventListener("click", () => $("#researchAll").click());
       $("#showAllStages")?.addEventListener("click", () => { state.mapHidden.clear(); placed.forEach((l) => markers[l.id].addTo(map)); paintSide(); });
     }
     paintSide();
@@ -1699,7 +1723,8 @@
         : r.last_error ? `⚠️ ${esc(r.last_error)}` : "";
       if (lastDone !== null && r.done > lastDone) {  // something finished: refresh the lead data quietly
         const fresh = await api("GET", "leads?area=all");
-        fresh.forEach((f) => { if (byId[f.id]) Object.assign(byId[f.id], f); });
+        fresh.forEach((f) => { if (byId[f.id]) { Object.assign(byId[f.id], f); const m = markers[f.id]; if (m) { m.setStyle(dotStyle(byId[f.id])); shown(byId[f.id]) ? m.addTo(map) : m.remove(); } } });
+        paintSide();
       }
       lastDone = r.done;
     }
@@ -1707,8 +1732,8 @@
     const poll = setInterval(paintResearch, 4000);
     state.maps.push({ setAgents() {}, fire() {}, destroy() { clearInterval(poll); } });
     $("#researchAll").addEventListener("click", async (e) => {
-      const r = await api("POST", "research", {});
-      toast(r.queued ? `Research Agent is looking up ${r.queued} businesses, one at a time` : "Everything here is already researched");
+      const r = await api("POST", "research", { missing_email: true });
+      toast(r.queued ? `Research Agent is looking for emails for ${r.queued} businesses, one at a time` : "Every business here already has an email");
       paintResearch(); tick();
     });
   }
