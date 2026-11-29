@@ -342,7 +342,7 @@
         (!q || [l.business, l.city, l.category, l.contact_name].some((v) => (v || "").toLowerCase().includes(q))));
       $("#leadRows").innerHTML = list.length ? list.map((l) => `
         <tr class="clickable" data-id="${l.id}">
-          <td><div class="strong">${esc(l.business)}</div><div class="sub">${esc(l.category)}</div></td>
+          <td><div class="strong">${esc(l.business)}</div><div class="sub">${esc(l.category)} ${kindTag(l)}</div></td>
           <td class="hide-sm">${esc(l.city)}${l.distance != null ? `<div class="sub">${miles(l.distance)} away</div>` : ""}</td>
           <td class="hide-sm"><div>${esc(l.contact_name)}</div><div class="sub">${esc(l.phone)}</div>${emailTag(l)}</td>
           <td>${badge(l.stage, STAGE_LABEL[l.stage])}</td>
@@ -431,6 +431,13 @@
     : `<span class="em no">no email yet</span>`;
   const RESEARCH_LABEL = { queued: "⏳ Waiting for the Research Agent", running: "🔍 Research Agent is looking this up…", done: "✓ Researched", failed: "⚠️ Research didn't work last time", paused: "⏸ Research paused (Claude Pro limit)" };
   function leadDetails(l) { try { return JSON.parse(l.details || "{}") || {}; } catch (e) { return {}; } }
+  // What kind of prospect this is: no website, Facebook only, or an outdated website.
+  const KIND = { no_website: ["No website", "k-none"], social_only: ["Facebook only", "k-social"], outdated_site: ["Outdated site", "k-old"],
+    has_good_site: ["Has a good site", "k-good"], has_site: ["May have a site", "k-good"] };
+  const leadKind = (l) => { const d = leadDetails(l); return d.kind || (d.web_research?.website ? "has_site" : l.osm_id ? "no_website" : null); };
+  const kindTag = (l) => { const k = KIND[leadKind(l)]; return k ? `<span class="kind ${k[1]}">${k[0]}</span>` : ""; };
+  const leadSite = (l) => { const d = leadDetails(l); return d.website || d.web_research?.website || ""; };
+  const emailSource = (l) => { const d = leadDetails(l); return d.web_research?.email_source || d.email_source || ""; };
   const linkOut = (url, label) => url ? `<a href="${esc(/^https?:/i.test(url) ? url : "https://" + url)}" target="_blank" rel="noopener">${esc(label || url)}</a>` : "";
   function businessInfo(l) {
     const d = leadDetails(l), w = d.web_research || {}, m = d.map_listing || {};
@@ -445,7 +452,12 @@
         <div class="biz-head"><h3>Business info</h3>
           <span class="muted">${esc(RESEARCH_LABEL[st] || "Not researched yet")}</span>
           ${busy ? "" : `<button class="btn small ${st === "done" ? "" : "glow"}" id="researchLead">🔍 ${st === "done" ? "Research again" : "Research this business"}</button>`}</div>
-        ${w.website ? `<div class="biz-warn">⚠️ It already seems to have a website: ${linkOut(w.website)}</div>` : ""}
+        ${(() => { const k = leadKind(l), site = leadSite(l);
+          if (k === "outdated_site") return `<div class="biz-warn old">🕰️ Their website is out of date: ${esc((d.site_problems || []).join(", "))}. ${linkOut(site, "See their site")}</div>`;
+          if (k === "social_only") return `<div class="biz-warn social">📱 Only a social media page, no real website${site ? ": " + linkOut(site) : ""}</div>`;
+          if (k === "has_good_site") return `<div class="biz-warn">⚠️ It already has a working, modern website: ${linkOut(site)}. Probably not a prospect.</div>`;
+          if (site) return `<div class="biz-warn">⚠️ It already seems to have a website: ${linkOut(site)}</div>`;
+          return ""; })()}
         <dl class="kv">
           ${row("Owner", esc(w.owner || ""))}
           ${row("Reviews", (l.rating ? "★ " + esc(l.rating) : "") + (w.review_count ? ` from ${esc(w.review_count)} reviews` : "") + (w.review_summary ? `<div class="muted">${esc(w.review_summary)}</div>` : ""))}
@@ -478,7 +490,7 @@
     const site = l.websites[0];
     const panel = openDrawer(`
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
-        <div><h2 style="font-size:22px">${esc(l.business)}</h2><div class="muted">${esc(l.category)} · ${esc(l.city)}</div></div>
+        <div><h2 style="font-size:22px">${esc(l.business)}</h2><div class="muted">${esc(l.category)} · ${esc(l.city)} ${kindTag(l)}</div></div>
         <button class="btn ghost" data-close aria-label="Close">✕</button>
       </div>
       <div class="toolbar" style="margin:16px 0">
@@ -490,7 +502,7 @@
       <dl class="kv">
         <dt>Contact</dt><dd>${esc(l.contact_name || "–")}</dd>
         <dt>Phone</dt><dd>${esc(l.phone || "–")}</dd>
-        <dt>Email</dt><dd>${l.email ? `<a href="mailto:${esc(l.email)}">${esc(l.email)}</a>${leadDetails(l).web_research?.email_source ? ` <span class="muted" style="font-size:12px">(found on ${linkOut(leadDetails(l).web_research.email_source, (leadDetails(l).web_research.email_source.match(/\/\/(?:www\.)?([^/]+)/) || [])[1] || "source")})</span>` : ""}` : lookingForEmail(l) ? "<span class='muted'>🔍 The Research Agent is looking for it…</span>" : "<span class='muted'>Not found yet. Click <b>Research again</b> below to keep looking.</span>"}</dd>
+        <dt>Email</dt><dd>${l.email ? `<a href="mailto:${esc(l.email)}">${esc(l.email)}</a>${emailSource(l) ? ` <span class="muted" style="font-size:12px">(found on ${/^https?:/i.test(emailSource(l)) ? linkOut(emailSource(l), (emailSource(l).match(/\/\/(?:www\.)?([^/]+)/) || [])[1] || "source") : esc(emailSource(l))})</span>` : ""}` : lookingForEmail(l) ? "<span class='muted'>🔍 The Research Agent is looking for it…</span>" : "<span class='muted'>Not found yet. Click <b>Research again</b> below to keep looking.</span>"}</dd>
         <dt>Address</dt><dd>${esc(l.address || "–")}</dd>
         <dt>Rating</dt><dd>${l.rating ? "★ " + l.rating : "–"}</dd>
         <dt>Found on</dt><dd>${esc(l.source || "–")}</dd>
@@ -1489,7 +1501,7 @@
       return { radius: inArea(l) ? 8 : 5, weight: has ? 2 : 3, color: has ? "#fff" : c, fillColor: has ? c : "#fff", fillOpacity: inArea(l) ? 0.95 : 0.4 };
     };
     const leadPopup = (l) => `<div class="map-pop" data-lead-pop="${l.id}">
-        <b class="pop-title">${esc(l.business)}</b>
+        <b class="pop-title">${esc(l.business)}</b> ${kindTag(l)}
         <div class="muted">${esc(where(l))}${l.distance != null && a ? ` · ${miles(l.distance)} away` : ""}</div>
         ${l.address ? `<div>${esc(l.address)}</div>` : ""}
         <label class="pop-stage">Stage <select class="input mini" data-act="stage">${STAGES.map(([k, v]) => `<option value="${k}" ${l.stage === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
@@ -1498,7 +1510,7 @@
           ${l.email ? `<a href="mailto:${esc(l.email)}">✉️ ${esc(l.email)}</a>` : `<span class="muted">✉️ ${lookingForEmail(l) ? "finding email…" : "no email yet"}</span>`}
           <a href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}" target="_blank" rel="noopener">🧭 Directions</a>
         </div>
-        <div class="pop-research ${esc(l.research_status || "")}">${esc(RESEARCH_LABEL[l.research_status] || "Not researched yet")}${leadDetails(l).web_research?.website ? " · ⚠️ may already have a website" : ""}</div>
+        <div class="pop-research ${esc(l.research_status || "")}">${esc(RESEARCH_LABEL[l.research_status] || "Not researched yet")}${leadKind(l) === "has_good_site" ? " · ⚠️ already has a good website" : leadKind(l) === "has_site" ? " · ⚠️ may already have a website" : ""}</div>
         <div class="pop-actions">
           <button class="btn small primary" data-act="open">Open lead</button>
           ${["queued", "running"].includes(l.research_status) ? "" : `<button class="btn small" data-act="research">🔍 ${l.research_status === "done" ? "Research again" : "Research"}</button>`}
@@ -1666,7 +1678,7 @@
       $("#mapList").innerHTML = list.length ? list.map((l) => `
         <div class="map-item" data-lead="${l.id}" role="button" tabindex="0" title="Show on the map">
           <i style="background:${STAGE_COLOR[l.stage] || "#64748b"}"></i>
-          <span class="nm"><b>${esc(l.business)}</b><small>${esc(where(l))}</small>${emailTag(l)}</span>
+          <span class="nm"><b>${esc(l.business)}</b><small>${esc(where(l))}</small><span class="nm-tags">${kindTag(l)}${emailTag(l)}</span></span>
           <span class="ds">${l.distance != null && a ? miles(l.distance) : esc(STAGE_LABEL[l.stage] || "")}</span>
           <button class="btn small ghost" data-open="${l.id}" title="Open ${esc(l.business)}">Open ›</button>
         </div>`).join("") : `<div class="empty">Nothing to show here.${state.emailOnly ? `<br>No emails found yet in this area. <button class="linkish" id="findEmails">Look for emails</button> or <button class="linkish" id="showNoEmail">show businesses without one</button>.` : ""}<br>${a ? `<button class="linkish" id="widen">Make the range bigger</button>` : ""}${state.mapHidden.size ? ` <button class="linkish" id="showAllStages">Show every stage</button>` : ""}</div>`;

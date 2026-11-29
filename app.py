@@ -38,6 +38,7 @@ from urllib.parse import parse_qs, urlparse
 import agent_ai
 import geo
 import lead_finder
+import site_check
 import site_builder
 import stripe_client
 
@@ -682,7 +683,7 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
                 conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('email_goal',?)", (json.dumps(goal),))
                 conn.commit()
     with db_lock:
-        agent_note("master", "lead_finder", f"Find {what} without a website near {area_name}")
+        agent_note("master", "lead_finder", f"Find {what} near {area_name} with no website, only a Facebook page, or an outdated site")
         conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key='lead_finder'",
                      (f"Searching {area_name} for {what}", now()))
         conn.commit()
@@ -706,20 +707,34 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
                 continue
             ts = now()
             notes = "Why it's a good lead: " + "; ".join(f["why"]) + "."
+            if f["website"]:
+                notes += f"\nTheir current page: {f['website']}"
             if f["hours_raw"]:
                 notes += f"\nOpening hours (from the map): {f['hours_raw']}"
+            det = {"map_listing": f["map_info"], "why": f["why"], "kind": f["kind"]}
+            if f["website"]:
+                det["website"] = f["website"]
+            if f["site_problems"]:
+                det["site_problems"] = f["site_problems"]
+            if f["email"]:
+                det["email_source"] = f["email_source"]
+                det["email_status"] = "found"
             cur = conn.execute(
                 "INSERT INTO leads (business,category,city,phone,email,address,stage,has_website,source,notes,hours,lat,lng,osm_id,details,research_status,created_at,updated_at)"
-                " VALUES (?,?,?,?,?,?,'discovered',0,'OpenStreetMap (Lead Finder)',?,?,?,?,?,?,'queued',?,?)",
-                (f["business"], f["category"], f["city"] or area_name.split(",")[0], f["phone"], f["email"], f["address"],
+                " VALUES (?,?,?,?,?,?,'discovered',?,'OpenStreetMap (Lead Finder)',?,?,?,?,?,?,'queued',?,?)",
+                (f["business"], f["category"], f["city"] or area_name.split(",")[0], f["phone"], f["email"] or None, f["address"],
+                 1 if f["kind"] == "outdated_site" else 0,
                  notes, lead_finder.hours_lines(f["hours_raw"]) or None, f["lat"], f["lng"], f["osm_id"],
-                 json.dumps({"map_listing": f["map_info"], "why": f["why"]}), ts, ts))
+                 json.dumps(det), ts, ts))
             conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
-                         (cur.lastrowid, "note", f"Lead Finder found this business near {area_name}. No website listed.", ts))
+                         (cur.lastrowid, "note", f"Lead Finder found this business near {area_name}. "
+                          + {"no_website": "No website listed.", "social_only": "Only has a social media page.",
+                             "outdated_site": "Its website is out of date: " + ", ".join(f["site_problems"][:3]) + "."}[f["kind"]]
+                          + (f" Email: {f['email']} (from {f['email_source']})." if f["email"] else ""), ts))
             f["id"] = cur.lastrowid
             added.append(f)
         n = len(added)
-        agent_note("lead_finder", "master", f"Found {n} {what} with no website near {area_name}" if n else f"No new {what} without a website near {area_name}")
+        agent_note("lead_finder", "master", f"Found {n} {what} that need a website near {area_name}" if n else f"No new {what} that need a website near {area_name}")
         if n:
             agent_note("lead_finder", "research", f"Please check details for {n} new leads near {area_name}")
             agent_note("master", "design", f"{n} new businesses could use a website")
@@ -730,7 +745,7 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
     where_txt = f"within {searched:.0f} miles of **{area_name}**" if area_name != "the spot you picked" else "around **the spot you picked**"
     capped = f" (I searched up to {lead_finder.MAX_SEARCH_MILES} miles, the most the free map search handles well.)" if radius > lead_finder.MAX_SEARCH_MILES else ""
     if not added:
-        summary = (f"I sent the **Lead Finder** to look for {what} {where_txt}. It didn't find any new ones without a website.{capped}\n\n"
+        summary = (f"I sent the **Lead Finder** to look for {what} {where_txt}. It didn't find any new ones that need a website.{capped}\n\n"
                    "Try a bigger range, another place, or a type of business, like \"find plumbers in Boulder, CO within 15 miles\".")
     else:
         lines = []
@@ -741,10 +756,16 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
                 bits.append(f"📞 {f['phone']}")
             if f["hours_raw"]:
                 bits.append(f"🕒 {f['hours_raw'][:60]}")
-            lines.append(f"{i}. **{f['business']}**, {f['category']}\n   " + " · ".join(bits) + "\n   Why: " + "; ".join(f["why"][:3]))
+            if f["email"]:
+                bits.insert(0, f"✉️ {f['email']}")
+            lines.append(f"{i}. **{f['business']}**, {f['category']} · _{lead_finder.KIND_LABEL[f['kind']]}_\n   " + " · ".join(bits) + "\n   Why: " + "; ".join(f["why"][:3]))
         with_phone = sum(1 for f in added if f["phone"])
-        summary = (f"I sent the **Lead Finder** to look for {what} {where_txt}. It found **{len(added)} new {'business' if len(added) == 1 else 'businesses'} with no website**, "
-                   f"and {with_phone} of them {'has' if with_phone == 1 else 'have'} a phone number. They're pinned on the [Map](#map) now and saved in [Leads](#leads).{capped}\n\n"
+        with_email = sum(1 for f in added if f["email"])
+        kinds = [f"{c} {lead_finder.KIND_LABEL[k].lower()}" for k in ("no_website", "social_only", "outdated_site")
+                 if (c := sum(1 for f in added if f["kind"] == k))]
+        summary = (f"I sent the **Lead Finder** to look for {what} {where_txt}. It found **{len(added)} new {'business' if len(added) == 1 else 'businesses'} that need a website** "
+                   f"({', '.join(kinds)}). **{with_email} already {'has' if with_email == 1 else 'have'} an email**, and {with_phone} {'has' if with_phone == 1 else 'have'} a phone number. "
+                   f"They're pinned on the [Map](#map) now and saved in [Leads](#leads).{capped}\n\n"
                    + "\n".join(lines)
                    + (f"\n…and {len(added) - 10} more on the map." if len(added) > 10 else "")
                    + "\n\nThe **Research Agent** is now hunting for each one's **email** first (Facebook, Instagram, Yelp, BBB, directories), plus owner, phone, hours and reviews. "
@@ -849,10 +870,21 @@ def research_one(lead):
             if city and not lead.get("city"):
                 updates["city"] = city
             details["postcode"] = postcode or details.get("postcode")
-    # 2) Web research through Claude Code (counts toward your Pro limits).
+    # 2) Free: open their own website (if they have one) and read any email written on it.
+    free_note = ""
+    own = details.get("website")
+    if own and not lead.get("email") and not site_check.is_social(own):
+        chk = site_check.check(own)
+        if chk.get("emails"):
+            updates["email"] = chk["emails"][0]
+            details["email_source"] = chk.get("email_page") or own
+            free_note = "Email read straight off their website (free). "
+    # 3) Web research through Claude Code (counts toward your Pro limits). Skipped when we already have an email.
     claude = find_claude_path()
     found = {}
-    if claude:
+    if updates.get("email") or lead.get("email"):
+        pass
+    elif claude:
         found = agent_ai.research(claude, {**lead, **updates}, str(RESEARCH_DIR))
     else:
         research_state["last_error"] = "Claude Code isn't installed, so only the map address could be filled in."
@@ -880,8 +912,23 @@ def research_one(lead):
     except (TypeError, ValueError):
         pass
     site = clean(found.get("website"))
+    site_ok = False
     if site:
         updates["has_website"] = 1
+        if not site_check.is_social(site):  # free: is the website they already have any good?
+            chk = site_check.check(site)
+            if chk.get("emails") and not (updates.get("email") or lead.get("email") or clean(found.get("email"))):
+                found["email"] = chk["emails"][0]
+                found["email_source"] = chk.get("email_page") or site
+                updates["email"] = found["email"]
+            if chk.get("outdated"):
+                details.update(kind="outdated_site", website=site, site_problems=chk.get("problems", []))
+            else:
+                site_ok = True
+                details["kind"] = "has_good_site"
+                details["website"] = site
+        elif details.get("kind") in (None, "no_website"):
+            details.update(kind="social_only", website=site)
     web = {k: found.get(k) for k in ("website", "email_source", "owner", "postcode", "review_count", "review_summary", "facebook",
                                      "instagram", "yelp", "google_maps", "year_founded", "employees", "sales_notes",
                                      "sources", "confidence") if found.get(k) not in (None, "", [])}
@@ -901,11 +948,61 @@ def research_one(lead):
         text = ("✉️ Email found: " + email_now + ". " if updates.get("email") else
                 "" if email_now else "No public email found yet. ") + "Research Agent looked this business up. " + (
             f"Added: {', '.join(got + [x.replace('_', ' ') for x in extra])}." if got or extra else "Nothing new found online.")
-        if site:
-            text += f" ⚠️ It already seems to have a website: {site}"
+        if not found and email_now:
+            text = "Already had an email, so the Research Agent skipped the web search (saves your Claude Pro usage). " + (
+                f"Added: {', '.join(got)}." if got else "")
+        text = free_note + text
+        if site_ok:
+            text += f" ⚠️ It already has a working, modern website ({site}), so it's probably not a prospect."
+        elif site and details.get("kind") == "outdated_site":
+            text += f" Its website ({site}) is out of date: " + ", ".join(details.get("site_problems", [])[:3]) + "."
+        elif site:
+            text += f" Only has a social page: {site}"
         conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)", (lead["id"], "note", text, ts))
-        agent_note("research", "master", f"Researched {lead['business']}" + (" (already has a website)" if site else ""))
+        agent_note("research", "master", f"Researched {lead['business']}" + (" (already has a good website)" if site_ok else ""))
         conn.commit()
+
+
+def check_known_websites():
+    """Free, in the background: for leads the Research Agent found a website for, open that site and
+    see whether it's out of date (still a prospect) or fine (probably not), and pick up any email on it."""
+    with db_lock:
+        todo = [dict(r) for r in conn.execute("SELECT id, email, details FROM leads WHERE details LIKE '%\"website\"%'")]
+    for r in todo:
+        d = json.loads(r["details"] or "{}")
+        site = (d.get("web_research") or {}).get("website")
+        if d.get("kind") or not site:
+            continue
+        if site_check.is_social(site):
+            d.update(kind="social_only", website=site)
+            chk = {}
+        else:
+            chk = site_check.check(site)
+            d["website"] = site
+            if chk.get("outdated"):
+                d.update(kind="outdated_site", site_problems=chk.get("problems", []))
+            else:
+                d["kind"] = "has_good_site"
+        ts = now()
+        with db_lock:
+            email = None
+            if chk.get("emails") and not r["email"]:
+                email = chk["emails"][0]
+                d["email_source"] = chk.get("email_page") or site
+                d["email_status"] = "found"
+            conn.execute("UPDATE leads SET details=?, email=coalesce(email, ?), updated_at=? WHERE id=?", (json.dumps(d), email, ts, r["id"]))
+            msg = {"social_only": "Only has a social media page", "outdated_site": "Its website is out of date: " + ", ".join(d.get("site_problems", [])[:3]),
+                   "has_good_site": "It already has a working, modern website, so it's probably not a prospect"}[d["kind"]]
+            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                         (r["id"], "note", f"Website check ({site}): {msg}." + (f" ✉️ Email found on it: {email}." if email else ""), ts))
+            conn.commit()
+
+
+def safe_check_known_websites():
+    try:
+        check_known_websites()
+    except Exception as e:  # a background extra; never stop the app over it
+        print("  (website check skipped:", str(e)[:120] + ")")
 
 
 def research_status():
@@ -925,8 +1022,10 @@ def lead_brief(r):
     w = d.get("web_research") or {}
     out = {"business": r["business"], "type": r["category"], "address": ", ".join(x for x in [r["address"], r["city"]] if x),
            "phone": r["phone"], "email": r["email"], "contact": r["contact_name"], "stage": r["stage"],
-           "has_website": bool(r["has_website"]), "website": w.get("website"), "rating": r["rating"],
-           "researched": r["research_status"] == "done"}
+           "has_website": bool(r["has_website"]), "website": d.get("website") or w.get("website"), "rating": r["rating"],
+           "lead_type": {"no_website": "No website", "social_only": "Facebook only", "outdated_site": "Outdated website",
+                         "has_good_site": "Already has a good website"}.get(d.get("kind") or "no_website"),
+           "website_problems": d.get("site_problems"), "researched": r["research_status"] == "done"}
     return {k: v for k, v in out.items() if v not in (None, "", False) or k == "has_website"}
 
 
@@ -1930,6 +2029,7 @@ def main():
     waiting = [r["id"] for r in conn.execute("SELECT id FROM leads WHERE research_status='queued'")]
     if waiting:  # pick up research that was still waiting when the app last stopped
         queue_research(waiting)
+    threading.Thread(target=safe_check_known_websites, daemon=True).start()
     server = ThreadingHTTPServer((HOST, port), Handler)
     url = f"http://localhost:{port}"
     print(f"\n  WebTheory Command Center is running at {url}")
