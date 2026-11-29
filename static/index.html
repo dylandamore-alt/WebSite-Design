@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agency Command Center</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><span></span></div>
+      <div>
+        <div class="brand-name">Agency Command Center</div>
+        <div class="brand-sub">Your AI web-design agency</div>
+      </div>
+    </div>
+    <nav class="tabs" id="tabs" aria-label="Sections">
+      <a href="#overview" data-tab="overview">Overview</a>
+      <a href="#leads" data-tab="leads">Leads</a>
+      <a href="#websites" data-tab="websites">Websites</a>
+      <a href="#sales" data-tab="sales">Sales</a>
+      <a href="#agents" data-tab="agents">Agents</a>
+      <a href="#finances" data-tab="finances">Finances</a>
+    </nav>
+    <div class="topbar-right">
+      <span class="live-pill" id="livePill" title="Agent activity simulation"><i></i>Live</span>
+      <div class="avatar" title="Dylan, CEO">D</div>
+    </div>
+  </header>
+
+  <main id="view" class="view"></main>
+
+  <div id="drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-backdrop" data-close></div>
+    <aside class="drawer-panel" role="dialog" aria-modal="true"></aside>
+  </div>
+  <div id="modal" class="modal" aria-hidden="true">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-card" role="dialog" aria-modal="true"></div>
+  </div>
+  <div id="toast" class="toast" role="status"></div>
+
+  <script src="/neural.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
