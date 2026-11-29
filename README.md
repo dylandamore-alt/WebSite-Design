@@ -27,7 +27,7 @@ You can also double-click **`start.command`** in Finder. (The first time, macOS 
 | **Leads** | Your built-in CRM. Search and filter every business, click one to see details, change its stage, add notes, or create a demo website for it. |
 | **Websites** | Demo websites for leads, previewed right on your Mac. Run a QA check and mark a site "Ready to show" or "Live". |
 | **Sales** | Drag businesses through Discovered → Qualified → Demo created → Contacted → Converted. Outreach emails wait here for your approval. Approving opens the email **as a draft in your own mail app**; nothing is ever sent for you. |
-| **Agents** | The futuristic neural workspace. The Master Agent sits in the middle of your 8 specialist agents, connected by glowing "strings of memory". When work moves from one agent to another, a pulse of light travels along the string. Click an agent to see what it's doing, activate it or put it on standby. |
+| **Agents** | A 3D neural "brain": the Master Agent floats in the middle and your 8 specialist agents orbit around it, linked by glowing "strings of memory". When work moves from one agent to another, a pulse of light travels along the string. Drag to spin it, scroll to zoom, and click an agent to select it. **Open agent ›** goes inside that agent, where you can chat with it and edit its instructions, tasks, settings and history. |
 | **Finances** | Revenue, expenses, profit and recurring income, a 6-month chart, and a place to add income or expenses. |
 
 The **Live** button in the top right turns the agent activity simulation on or off.
@@ -50,6 +50,12 @@ Everything in the app can be changed with buttons, and every change is saved to 
 Each demo website is a complete, clickable site built from that business's details: menu, about, services, gallery, reviews, opening hours with a live "Open now" badge, a map with directions, click-to-call, and a contact form. Messages sent through the form show up on the lead in your dashboard.
 
 To change what a site shows, open the lead and click **Edit**. Fill in "About the business", "Services" and "Opening hours". Anything left empty uses a good default for that type of business.
+
+## Chatting with your agents
+
+Click the 💬 button (bottom right) or open any agent to chat with it. The agents run on **Claude Code on your Mac**, using the Claude Pro account you're signed in with, so there's no API key and no extra cost. Each message counts toward your normal Pro usage limits. Agents can see your live dashboard numbers. In chat they can only talk and can't change your data. Each agent's **Instructions** box controls how it thinks and talks.
+
+If chat says Claude Code isn't signed in, open Terminal, type `claude`, and sign in with your Pro account.
 
 ## Settings (⚙️ top right)
 
