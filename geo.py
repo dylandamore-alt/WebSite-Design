@@ -35,6 +35,9 @@ class GeoError(Exception):
     pass
 
 
+MI_TO_M = 1609.34
+
+
 def miles_between(lat1, lng1, lat2, lng2):
     if None in (lat1, lng1, lat2, lng2):
         return None
