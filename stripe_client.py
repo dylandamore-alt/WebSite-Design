@@ -116,6 +116,33 @@ def create_payment_link(key, *, amount, description, monthly, lead_id, customer_
     return {"stripe_id": link["id"], "url": link["url"]}
 
 
+def create_claim_link(key, *, setup, monthly, lead_id, customer_name):
+    """One checkout for a customer who wants their website: the setup fee now, then the monthly plan."""
+    meta = {"lead_id": lead_id or "", "source": "agency-command-center", "kind": "claim"}
+    name = f"Website for {customer_name}" if customer_name else "Website"
+    items = []
+    if monthly and float(monthly) >= 0.5:
+        prod = call(key, "POST", "/v1/products", {"name": f"{name}: monthly plan (hosting, updates, support)", "metadata": meta})
+        price = call(key, "POST", "/v1/prices", {"product": prod["id"], "unit_amount": int(round(float(monthly) * 100)),
+                                                 "currency": "usd", "recurring": {"interval": "month"}})
+        items.append({"price": price["id"], "quantity": 1})
+    if setup and float(setup) >= 0.5:
+        prod = call(key, "POST", "/v1/products", {"name": f"{name}: one-time setup", "metadata": meta})
+        price = call(key, "POST", "/v1/prices", {"product": prod["id"], "unit_amount": int(round(float(setup) * 100)), "currency": "usd"})
+        items.append({"price": price["id"], "quantity": 1})
+    if not items:
+        raise StripeError("Set a setup fee or a monthly price first.")
+    params = {"line_items": items, "metadata": meta,
+              "after_completion": {"type": "hosted_confirmation",
+                                   "hosted_confirmation": {"custom_message": "Thank you! Your new website is on its way. We'll be in touch within one business day."}}}
+    if monthly and float(monthly) >= 0.5:
+        params["subscription_data"] = {"metadata": meta}
+    else:
+        params["payment_intent_data"] = {"metadata": meta}
+    link = call(key, "POST", "/v1/payment_links", params)
+    return {"stripe_id": link["id"], "url": link["url"]}
+
+
 def _iso(ts):
     return datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone().date().isoformat()
 

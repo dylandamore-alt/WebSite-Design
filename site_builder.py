@@ -214,23 +214,49 @@ def pretty_hours(value):
     return f"{pretty_time(m.group(1))} – {pretty_time(m.group(2))}" if m else value
 
 
-def render_site(site, lead, site_id):
+def _content(site):
+    try:
+        c = json.loads(site.get("content") or "{}")
+        return c if isinstance(c, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def render_site(site, lead, site_id, offer=None):
+    """offer = {"setup": 499, "monthly": 49, "url": <Stripe claim link or None>, "agency": "WebTheory"}
+    adds the "Claim this website" bar to the demo."""
     lead = lead or {}
-    d = defaults_for(lead.get("category"))
+    c = _content(site)  # tailored content written by the Design Agent (if it has run)
+    d = dict(defaults_for(lead.get("category")))
+    if isinstance(c.get("faq"), list) and c["faq"]:
+        d["faq"] = [(str(x.get("q", "")), str(x.get("a", ""))) for x in c["faq"] if isinstance(x, dict) and x.get("q")] or d["faq"]
+    if c.get("icon"):
+        d["icon"] = str(c["icon"])[:4]
+    if isinstance(c.get("gallery"), list) and len(c["gallery"]) >= 3:
+        d["gallery"] = [str(g)[:4] for g in c["gallery"][:6]]
     e = lambda v: escape(str(v or ""))
     name = e(site["name"])
     color = site["color"] if re.fullmatch(r"#[0-9a-fA-F]{6}", site.get("color") or "") else "#6366f1"
     tpl = site.get("template") or "classic"
-    tagline = e(site.get("tagline") or d["tagline"])
-    about = e(lead.get("description") or d["about"]).replace("\n", "<br>")
-    services = parse_services(lead.get("services"), d["services"])
+    tagline = e(site.get("tagline") or c.get("tagline") or d["tagline"])
+    headline = e(c.get("headline") or site["name"])
+    about = e(c.get("about") or lead.get("description") or d["about"]).replace("\n", "<br>")
+    if isinstance(c.get("services"), list) and c["services"]:
+        services = [(str(x.get("name", "")), str(x.get("description") or "") + (f" · {x['price']}" if x.get("price") else ""))
+                    for x in c["services"] if isinstance(x, dict) and x.get("name")][:8]
+    else:
+        services = parse_services(lead.get("services"), d["services"])
+    offer_title = e(c.get("offer_title") or "What we do")
+    cta = e(c.get("cta") or "Send a message")
+    highlights = [x for x in (c.get("highlights") or []) if isinstance(x, dict) and x.get("title")][:3]
+    reviews = [x for x in (c.get("reviews") or []) if isinstance(x, dict) and x.get("text")][:3]
     hours = parse_hours(lead.get("hours"), d["hours"])
     city = e(lead.get("city") or "your town")
     phone = lead.get("phone") or ""
     email = lead.get("email") or ""
     address = lead.get("address") or ""
     owner = e(lead.get("contact_name") or "")
-    rating = lead.get("rating") or 4.9
+    rating = lead.get("rating")
     cat = e(lead.get("category") or "")
     tel = re.sub(r"[^\d+]", "", phone)
     year = date.today().year
@@ -250,9 +276,24 @@ def render_site(site, lead, site_id):
     gallery_html = "".join(
         f"<button class='tile reveal' style='--h:{(i * 47) % 360}deg' data-emoji='{g}' aria-label='Open photo {i + 1}'><span>{g}</span></button>"
         for i, g in enumerate(d["gallery"]))
+    # Only real reviews (found by the Design Agent) are shown, never made-up ones.
     reviews_html = "".join(
-        f"<div class='card review reveal'><div class='stars'>★★★★★</div><p>“{e(REVIEW_LINES[i % 3])}”</p><b>{REVIEWERS[(i + len(site['name'])) % len(REVIEWERS)]}</b></div>"
-        for i in range(3))
+        f"<div class='card review reveal'><div class='stars'>★★★★★</div><p>“{e(r['text'][:240])}”</p><b>{e(r.get('author') or 'A customer')}</b></div>"
+        for r in reviews)
+    if highlights:
+        stats_html = "".join(f"<div class='stat'><b>{e(h.get('icon') or '✓')}</b><span><b style='display:inline;font-size:14px;color:var(--ink)'>{e(h['title'])}</b><br>{e(h.get('text'))}</span></div>" for h in highlights)
+    else:
+        stats_html = ((f"<div class='stat'><b>{e(rating)}★</b><span>Customer rating</span></div>" if rating else "")
+                      + f"<div class='stat'><b>{len(services)}+</b><span>{offer_title}</span></div>"
+                      + f"<div class='stat'><b>100%</b><span>Local to {city}</span></div>")
+    if offer:
+        price = f"${offer['setup']:,.0f} setup + ${offer['monthly']:,.0f}/month"
+        claim_btn = (f'<a class="claim-btn" href="{e(offer["url"])}" target="_blank" rel="noopener">Claim this website</a>' if offer.get("url")
+                     else '<span class="claim-btn" style="cursor:default">Reply to our email to claim it</span>')
+        demo_bar = (f'<div class="claim"><span>✨ A free demo made for <b>{name}</b> by {e(offer.get("agency") or "WebTheory")}. '
+                    f'Make it yours: <b>{price}</b> (hosting, updates and support included).</span>{claim_btn}</div>')
+    else:
+        demo_bar = '<div class="demo-badge">Preview · not published yet</div>' 
     faq_html = "".join(f"<details class='reveal'><summary>{e(q)}</summary><p>{e(a)}</p></details>" for q, a in d["faq"])
     svc_options = "".join(f"<option>{e(n)}</option>" for n, _ in services)
     map_q = quote(f"{address}" if address else f"{lead.get('city', '')}")
@@ -318,6 +359,9 @@ input:focus,select:focus,textarea:focus{{border-color:var(--c);box-shadow:0 0 0 
 footer{{padding:36px 6vw;background:#111827;color:#d1d5db;font-size:14px}} footer .wrap{{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}}
 .fab{{position:fixed;right:18px;bottom:18px;z-index:30;display:none;background:var(--c);color:#fff;width:58px;height:58px;border-radius:50%;place-items:center;font-size:24px;text-decoration:none;box-shadow:0 10px 24px {color}66}}
 .demo-badge{{position:fixed;left:14px;bottom:14px;z-index:30;background:#111827;color:#fff;font-size:12px;padding:7px 12px;border-radius:999px;opacity:.85}}
+.claim{{position:fixed;left:12px;right:12px;bottom:12px;z-index:40;display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#111827f2;color:#fff;padding:12px 16px;border-radius:16px;box-shadow:0 12px 30px #0000004d;font-size:14px}}
+.claim-btn{{background:var(--c);color:#fff;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:999px;white-space:nowrap}}
+body:has(.claim) footer{{padding-bottom:110px}} body:has(.claim) .fab{{bottom:96px}}
 .js .reveal{{opacity:0;transform:translateY(18px);transition:opacity .5s ease,transform .5s ease}} .reveal.in{{opacity:1;transform:none}}
 @media (max-width:820px){{
   nav.links{{position:fixed;top:64px;left:12px;right:12px;flex-direction:column;align-items:stretch;gap:0;background:#fff;color:var(--ink);border-radius:16px;box-shadow:0 20px 40px #0000002a;padding:8px;display:none}}
@@ -331,7 +375,7 @@ footer{{padding:36px 6vw;background:#111827;color:#d1d5db;font-size:14px}} foote
   <a class="logo" href="#home"><i>{initials}</i>{name}</a>
   <nav class="links" id="links">
     <a href="#about">About</a><a href="#services">Services</a><a href="#gallery">Gallery</a>
-    <a href="#reviews">Reviews</a><a href="#visit">Hours &amp; location</a><a href="#contact">Contact</a>
+    {'<a href="#reviews">Reviews</a>' if reviews_html else ''}<a href="#visit">Hours &amp; location</a><a href="#contact">Contact</a>
     {f'<a class="call" href="tel:{e(tel)}">📞 {e(phone)}</a>' if phone else ''}
   </nav>
   <button class="burger" id="burger" aria-label="Menu">☰</button>
@@ -340,11 +384,11 @@ footer{{padding:36px 6vw;background:#111827;color:#d1d5db;font-size:14px}} foote
 <section class="hero" id="home">
   <div class="wrap" style="margin:0">
     <div class="kicker">{d['icon']} {cat or 'Local business'} in {city} · <span class="open" id="openNow"><i></i><span>Open now</span></span></div>
-    <h1>{name}</h1>
+    <h1>{headline}</h1>
     <p>{tagline}</p>
     <div class="btns">
       {f'<a class="btn main" href="tel:{e(tel)}">📞 Call {e(phone)}</a>' if phone else ''}
-      <a class="btn ghost" href="#contact">Send a message</a>
+      <a class="btn ghost" href="#contact">{cta}</a>
     </div>
   </div>
 </section>
@@ -354,17 +398,13 @@ footer{{padding:36px 6vw;background:#111827;color:#d1d5db;font-size:14px}} foote
     <h2>About us</h2>
     <p class="lead" style="margin-bottom:0">{about}</p>
     {f'<p style="color:var(--muted)">Run by <b style="color:var(--ink)">{owner}</b> and a team who love what they do.</p>' if owner else ''}
-    <div class="stats">
-      <div class="stat"><b>{e(rating)}★</b><span>Customer rating</span></div>
-      <div class="stat"><b>{len(services)}+</b><span>Services</span></div>
-      <div class="stat"><b>100%</b><span>Local to {city}</span></div>
-    </div>
+    <div class="stats">{stats_html}</div>
   </div>
-  <div class="badge-art reveal">{d['icon']}<small>⭐ Rated {e(rating)} by customers in {city}</small></div>
+  <div class="badge-art reveal">{d['icon']}<small>{'⭐ Rated ' + e(rating) + ' by customers in ' + city if rating else '📍 Proudly serving ' + city}</small></div>
 </div></section>
 
 <section id="services" class="alt"><div class="wrap">
-  <h2 class="reveal">What we do</h2><p class="lead reveal">Everything you need, done right the first time.</p>
+  <h2 class="reveal">{offer_title}</h2><p class="lead reveal">{'Everything you need, done right the first time.' if offer_title == 'What we do' else 'A look at what we offer.'}</p>
   <div class="grid">{svc_html}</div>
 </div></section>
 
@@ -373,10 +413,10 @@ footer{{padding:36px 6vw;background:#111827;color:#d1d5db;font-size:14px}} foote
   <div class="gallery">{gallery_html}</div>
 </div></section>
 
-<section id="reviews" class="alt"><div class="wrap">
-  <h2 class="reveal">What customers say</h2><p class="lead reveal">Rated {e(rating)} out of 5 by our neighbors.</p>
+{f"""<section id="reviews" class="alt"><div class="wrap">
+  <h2 class="reveal">What customers say</h2><p class="lead reveal">{'Rated ' + e(rating) + ' out of 5 by our neighbors.' if rating else 'Kind words from our customers.'}</p>
   <div class="grid">{reviews_html}</div>
-</div></section>
+</div></section>""" if reviews_html else ""}
 
 <section id="visit"><div class="wrap">
   <h2 class="reveal">Hours &amp; location</h2><p class="lead reveal">{e(address) or 'Serving ' + city + ' and nearby'}</p>
@@ -414,7 +454,7 @@ footer{{padding:36px 6vw;background:#111827;color:#d1d5db;font-size:14px}} foote
 
 <footer><div class="wrap"><span>&copy; {year} {name} · {city}</span><span><a href="#home">Back to top ↑</a></span></div></footer>
 {f'<a class="fab" href="tel:{e(tel)}" aria-label="Call">📞</a>' if phone else ''}
-<div class="demo-badge">Preview · not published yet</div>
+{demo_bar}
 <div class="lightbox" id="lightbox"></div>
 
 <script>

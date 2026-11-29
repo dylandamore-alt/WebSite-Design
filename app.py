@@ -218,6 +218,8 @@ CREATE TABLE IF NOT EXISTS stripe_payments (
 # Columns added after the first version. Older databases get them automatically.
 NEW_COLUMNS = {
     "agents": [("instructions", "TEXT")],
+    "websites": [("content", "TEXT"), ("design_status", "TEXT")],
+    "drafts": [("kind", "TEXT"), ("approved_at", "TEXT")],
     "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT"), ("lat", "REAL"), ("lng", "REAL"), ("osm_id", "TEXT"), ("details", "TEXT"), ("research_status", "TEXT")],
 }
 
@@ -636,7 +638,170 @@ def agent_note(frm, to, message):
 PITCH_WORDS = re.compile(r"\b(build|make|create)\b.*\b(sites?|websites?|demos?)\b|\bdraft\b.*\bemails?\b|\b(emails?|outreach)\b.*\bdraft", re.I)
 
 
-def pitch_email(lead, details):
+DEFAULT_PRICES = {"setup": 499.0, "monthly": 49.0}
+FOLLOWUP_DAYS = 4
+
+
+def get_prices():
+    """Dylan's prices (Settings). Call WITHOUT holding db_lock."""
+    with db_lock:
+        r = conn.execute("SELECT value FROM settings WHERE key='prices'").fetchone()
+    try:
+        p = {**DEFAULT_PRICES, **json.loads(r["value"])} if r else dict(DEFAULT_PRICES)
+        return {"setup": float(p["setup"]), "monthly": float(p["monthly"])}
+    except (TypeError, ValueError, KeyError):
+        return dict(DEFAULT_PRICES)
+
+
+def price_text(p):
+    return f"${p['setup']:,.0f} to set up, then ${p['monthly']:,.0f} a month for hosting, updates and support"
+
+
+def claim_link(lead_id, make=True):
+    """The Stripe checkout where this business can buy its website. Made once, only when Stripe is connected."""
+    with db_lock:
+        r = conn.execute("SELECT url FROM payment_links WHERE lead_id=? AND description='Website claim' ORDER BY id DESC LIMIT 1", (lead_id,)).fetchone()
+        if r or not make:
+            return r["url"] if r else None
+        key = conn.execute("SELECT value FROM settings WHERE key='stripe_secret_key'").fetchone()
+        lead = conn.execute("SELECT business FROM leads WHERE id=?", (lead_id,)).fetchone()
+    if not key or not lead:
+        return None
+    p = get_prices()
+    try:
+        link = stripe_client.create_claim_link(key["value"], setup=p["setup"], monthly=p["monthly"], lead_id=lead_id, customer_name=lead["business"])
+    except stripe_client.StripeError:
+        return None
+    with db_lock:
+        conn.execute("INSERT INTO payment_links (lead_id,stripe_id,url,amount,monthly,description,mode,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                     (lead_id, link["stripe_id"], link["url"], p["setup"] + p["monthly"], 1 if p["monthly"] else 0, "Website claim",
+                      stripe_client.mode_of(key["value"]), "waiting", now()))
+        conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                     (lead_id, "payment", f"Claim link ready: {price_text(p)}. It's the button on their demo website.", now()))
+        conn.commit()
+    return link["url"]
+
+
+# Design Agent queue: writes each demo website's content from the business's own details (Claude Code, Pro sign-in).
+design_q = queue.Queue()
+design_state = {"thread": None, "current": None, "last_error": None}
+
+
+def queue_design(site_ids):
+    ids = [int(i) for i in site_ids]
+    with db_lock:
+        for i in ids:
+            conn.execute("UPDATE websites SET design_status='queued' WHERE id=? AND coalesce(design_status,'')!='running'", (i,))
+        conn.commit()
+    for i in ids:
+        design_q.put(i)
+    t = design_state["thread"]
+    if not t or not t.is_alive():
+        design_state["thread"] = threading.Thread(target=design_worker, daemon=True)
+        design_state["thread"].start()
+
+
+def design_worker():
+    while True:
+        try:
+            site_id = design_q.get(timeout=5)
+        except queue.Empty:
+            design_state["current"] = None
+            return
+        with db_lock:
+            site = conn.execute("SELECT * FROM websites WHERE id=?", (site_id,)).fetchone()
+            lead = conn.execute("SELECT * FROM leads WHERE id=?", (site["lead_id"],)).fetchone() if site and site["lead_id"] else None
+            if not site or not lead or site["design_status"] not in ("queued", None, ""):
+                continue
+            conn.execute("UPDATE websites SET design_status='running' WHERE id=?", (site_id,))
+            conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key='design'", (f"Designing a website for {lead['business']}", now()))
+            conn.commit()
+            manual_until["design"] = datetime.now().timestamp() + MANUAL_HOLD_SECONDS
+        design_state["current"] = site_id
+        try:
+            design_one(dict(site), dict(lead))
+        except agent_ai.AIError as e:
+            with db_lock:
+                if str(e) == "USAGE_LIMIT":
+                    conn.execute("UPDATE websites SET design_status='paused' WHERE design_status IN ('queued','running')")
+                    agent_note("design", "master", "Paused: Claude Pro usage limit reached. Websites will be tailored after it resets.")
+                    design_state["last_error"] = "Your Claude Pro usage limit was reached. Tailoring websites is paused until it resets."
+                    while not design_q.empty():
+                        design_q.get_nowait()
+                else:
+                    conn.execute("UPDATE websites SET design_status='failed' WHERE id=?", (site_id,))
+                    design_state["last_error"] = str(e)
+                conn.commit()
+        except Exception as e:  # never let one site stop the queue
+            with db_lock:
+                conn.execute("UPDATE websites SET design_status='failed' WHERE id=?", (site_id,))
+                conn.commit()
+            design_state["last_error"] = str(e)[:200]
+        finally:
+            design_state["current"] = None
+            with db_lock:
+                left = conn.execute("SELECT COUNT(*) FROM websites WHERE design_status IN ('queued','running')").fetchone()[0]
+                if not left:
+                    conn.execute("UPDATE agents SET status='standby', task=?, updated_at=? WHERE key='design'", ("Websites tailored", now()))
+                conn.commit()
+
+
+def design_one(site, lead):
+    details = json.loads(lead.get("details") or "{}")
+    claude = find_claude_path()
+    c = agent_ai.design_site(claude, lead, details, str(DATA_DIR / "agent-design"))
+    style = c.get("style") if c.get("style") in TEMPLATES else site["template"]
+    color = c.get("color") if re.fullmatch(r"#[0-9a-fA-F]{6}", str(c.get("color") or "")) else site["color"]
+    ts = now()
+    with db_lock:
+        conn.execute("UPDATE websites SET content=?, template=?, color=?, tagline=?, design_status='done', updated_at=? WHERE id=?",
+                     (json.dumps(c), style, color, (c.get("tagline") or site["tagline"] or "")[:200], ts, site["id"]))
+        n = len(c.get("services") or [])
+        conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                     (lead["id"], "agent", f"Design Agent tailored the demo website to this business: {c.get('offer_title') or 'services'} ({n} items), "
+                      f"their own wording{', real reviews' if c.get('reviews') else ''}, and a {style} look.", ts))
+        agent_note("design", "qa", f"Tailored website for {lead['business']} is ready to check")
+        conn.commit()
+
+
+def make_followups():
+    """A friendly follow-up draft for anyone who hasn't answered a few days after you sent the first email."""
+    cutoff = (datetime.now() - timedelta(days=FOLLOWUP_DAYS)).isoformat(timespec="seconds")
+    with db_lock:
+        due = [dict(r) for r in conn.execute(
+            "SELECT d.lead_id, l.business, l.contact_name, l.email FROM drafts d JOIN leads l ON l.id=d.lead_id"
+            " WHERE d.status='approved' AND coalesce(d.kind,'first')='first' AND d.approved_at IS NOT NULL AND d.approved_at <= ?"
+            " AND l.stage='contacted' AND NOT EXISTS (SELECT 1 FROM drafts f WHERE f.lead_id=d.lead_id AND f.kind='followup')", (cutoff,))]
+    for r in due:
+        url = claim_link(r["lead_id"])
+        p = get_prices()
+        first = (r["contact_name"] or "").split()[0] if (r["contact_name"] or "").strip() else ""
+        body = (f"{'Hi ' + first if first else 'Hi ' + r['business'] + ' team'},\n\n"
+                f"Just following up on the website demo I made for {r['business']}. I'd love to show it to you, and it only takes a minute to look at.\n\n"
+                f"If you like it, it's {price_text(p)}, and I can have it live within a week."
+                + (f" You can claim it here whenever you're ready: {url}" if url else "")
+                + "\n\nWould you like me to send you the link?\n\nBest,\nDylan\nWebTheory")
+        with db_lock:
+            conn.execute("INSERT INTO drafts (lead_id,subject,body,status,kind,created_at) VALUES (?,?,?,?,?,?)",
+                         (r["lead_id"], f"Following up: your new website, {r['business']}", body, "pending", "followup", now()))
+            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                         (r["lead_id"], "agent", f"No reply after {FOLLOWUP_DAYS} days, so the Sales Agent wrote a follow-up email. It's waiting for your OK in Sales.", now()))
+            agent_note("sales", "master", f"Follow-up for {r['business']} waiting for your approval")
+            conn.execute("UPDATE agents SET status='awaiting_approval', task='Outreach drafts need your OK', progress=100, updated_at=? WHERE key='sales'", (now(),))
+            conn.commit()
+    return len(due)
+
+
+def followup_loop():
+    while True:
+        try:
+            make_followups()
+        except Exception as e:  # keep the app running no matter what
+            print("  (follow-up check skipped:", str(e)[:120] + ")")
+        threading.Event().wait(3600)
+
+
+def pitch_email(lead, details, prices=None):
     """A short, friendly outreach email that fits why this business needs a website."""
     first = (lead.get("contact_name") or "").split()[0] if (lead.get("contact_name") or "").strip() else ""
     hi = f"Hi {first}," if first and first[0].isalpha() else f"Hi {lead['business']} team,"
@@ -663,7 +828,8 @@ def pitch_email(lead, details):
     body = (f"{hi}\n\n{hook}\n\n"
             f"I build websites for local businesses, so I went ahead and made a free demo of what a new site for {biz} could look like. "
             f"It has your services, hours, a map, and a button customers can tap to call you.\n\n"
-            f"Want me to send you the link? There's no cost to look, and if you like it I can have it live within a week.\n\n"
+            f"Want me to send you the link? There's no cost to look. If you like it, it's {price_text(prices or DEFAULT_PRICES)}, "
+            f"and I can have it live within a week.\n\n"
             f"Best,\nDylan\nWebTheory")
     subject = {"outdated_site": f"A fresh website for {biz}", "social_only": f"A website for {biz}"}.get(kind, f"A free website demo for {biz}")
     return subject, body
@@ -672,10 +838,20 @@ def pitch_email(lead, details):
 def pitch_lead(lead_id):
     """Make the demo website and the email draft for one lead, if it has an email and needs them.
     Call WITHOUT holding db_lock. Returns (made_site, made_draft)."""
+    prices = get_prices()  # read before taking the lock
     with db_lock:
         r = conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
-        if not r or not r["email"] or r["stage"] in ("contacted", "converted"):
+        if not r or not r["email"]:
             return False, False
+        if r["stage"] in ("contacted", "converted"):  # already emailed: just make sure their demo is tailored
+            redo = [x["id"] for x in conn.execute("SELECT id FROM websites WHERE lead_id=? AND content IS NULL AND coalesce(design_status,'') IN ('','failed')", (lead_id,))]
+        else:
+            redo = None
+    if r and r["email"] and r["stage"] in ("contacted", "converted"):
+        if redo:
+            queue_design(redo)
+        return False, False
+    with db_lock:
         lead = dict(r)
         details = json.loads(lead.get("details") or "{}")
         if details.get("kind") == "has_good_site":
@@ -691,10 +867,15 @@ def pitch_lead(lead_id):
                          (lead_id, "agent", "Design Agent built a demo website for this business.", ts))
             agent_note("design", "development", f"Demo website built for {lead['business']}")
             made_site = True
+        old = conn.execute("SELECT id FROM drafts WHERE lead_id=? AND status='pending' AND kind IS NULL AND body LIKE '%made a free demo%'"
+                           " AND body NOT LIKE '%a month for hosting%'", (lead_id,)).fetchone()
+        if old:  # drafts written before prices were added: rewrite them with your prices
+            subject, body = pitch_email(lead, details, prices)
+            conn.execute("UPDATE drafts SET subject=?, body=?, kind='first' WHERE id=?", (subject, body, old["id"]))
         if not conn.execute("SELECT 1 FROM drafts WHERE lead_id=? AND status IN ('pending','approved')", (lead_id,)).fetchone():
-            subject, body = pitch_email(lead, details)
-            conn.execute("INSERT INTO drafts (lead_id,subject,body,status,created_at) VALUES (?,?,?,?,?)",
-                         (lead_id, subject, body, "pending", ts))
+            subject, body = pitch_email(lead, details, prices)
+            conn.execute("INSERT INTO drafts (lead_id,subject,body,status,kind,created_at) VALUES (?,?,?,?,?,?)",
+                         (lead_id, subject, body, "pending", "first", ts))
             conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
                          (lead_id, "agent", "Sales Agent wrote an outreach email. It's waiting for your OK in Sales.", ts))
             agent_note("sales", "master", f"Outreach draft for {lead['business']} waiting for your approval")
@@ -705,6 +886,11 @@ def pitch_lead(lead_id):
             if made_draft:
                 conn.execute("UPDATE agents SET status='awaiting_approval', task='Outreach drafts need your OK', progress=100, updated_at=? WHERE key='sales'", (ts,))
         conn.commit()
+        untailored = [r["id"] for r in conn.execute(
+            "SELECT id FROM websites WHERE lead_id=? AND content IS NULL AND coalesce(design_status,'') IN ('','failed')", (lead_id,))]
+    if untailored:
+        queue_design(untailored)  # the Design Agent tailors it to this business (Claude Code)
+    claim_link(lead_id)  # Stripe checkout for the "Claim this website" button (only if Stripe is connected)
     return made_site, made_draft
 
 
@@ -712,7 +898,7 @@ def pitch_all():
     """Every lead that has an email gets its demo website and email draft (skips ones already done)."""
     with db_lock:
         ids = [r["id"] for r in conn.execute("SELECT l.id FROM leads l WHERE l.email IS NOT NULL AND l.email != '' AND l.email NOT LIKE '%.example'"
-                                             " AND l.stage NOT IN ('contacted','converted')" + NOT_DEMO + " ORDER BY l.id")]
+                                             " AND l.stage != 'converted'" + NOT_DEMO + " ORDER BY l.id")]
     sites = drafts = 0
     for i in ids:
         a, b = pitch_lead(i)
@@ -1402,7 +1588,7 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
-            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations", "/api/find-leads", "/api/research", "/api/pitch")):
+            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations", "/api/find-leads", "/api/research", "/api/pitch", "/api/design")):
                 result = self.payments_api(method, path[5:])
                 if isinstance(result, tuple):
                     self.send_json(*result)
@@ -1450,7 +1636,10 @@ class Handler(BaseHTTPRequestHandler):
             if not site:
                 return self.send_html("<h1>Website not found</h1>", 404)
             lead = conn.execute("SELECT * FROM leads WHERE id=?", (site["lead_id"],)).fetchone()
-        self.send_html(site_builder.render_site(dict(site), dict(lead) if lead else None, int(m.group(1))))
+        offer = None
+        if lead and lead["osm_id"]:  # real businesses get the "Claim this website" bar with your prices
+            offer = {**get_prices(), "url": claim_link(lead["id"], make=False), "agency": "WebTheory"}
+        self.send_html(site_builder.render_site(dict(site), dict(lead) if lead else None, int(m.group(1)), offer))
 
     # --- Stripe payments and settings ---
     # These talk to Stripe over the internet, so the database is only locked
@@ -1584,6 +1773,20 @@ class Handler(BaseHTTPRequestHandler):
                 research_state["last_error"] = None
                 queue_research(ids)
                 return {"queued": len(ids), **research_status()}
+        if parts[0] == "design":
+            if method == "POST":
+                ids = self.body().get("ids")
+                with db_lock:
+                    if not ids:
+                        ids = [r["id"] for r in conn.execute(
+                            "SELECT w.id FROM websites w JOIN leads l ON l.id=w.lead_id WHERE l.osm_id IS NOT NULL"
+                            " AND coalesce(w.design_status,'') NOT IN ('queued','running','done')")]
+                design_state["last_error"] = None
+                queue_design(ids)
+                return {"queued": len(ids)}
+            with db_lock:
+                counts = {r["s"]: r["n"] for r in conn.execute("SELECT coalesce(design_status,'') s, COUNT(*) n FROM websites GROUP BY 1")}
+            return {**counts, "last_error": design_state["last_error"]}
         if parts[0] == "pitch" and method == "POST":
             res = pitch_all()
             return {**res, "summary": pitch_summary(res)}
@@ -1693,11 +1896,22 @@ class Handler(BaseHTTPRequestHandler):
                 key = self.stripe_key()
                 with db_lock:
                     acct = conn.execute("SELECT value FROM settings WHERE key='stripe_account'").fetchone()
-                return {"stripe": {"connected": bool(key), "mode": stripe_client.mode_of(key),
+                return {"prices": get_prices(), "stripe": {"connected": bool(key), "mode": stripe_client.mode_of(key),
                                    "key_hint": (key[:8] + "…" + key[-4:]) if key else None,
                                    "account": acct["value"] if acct else None}}
+            if method == "PUT" and "prices" in (b := self.body()):
+                try:
+                    p = {"setup": round(float(b["prices"]["setup"]), 2), "monthly": round(float(b["prices"]["monthly"]), 2)}
+                except (TypeError, ValueError, KeyError):
+                    raise ApiError(400, "Prices must be numbers")
+                if p["setup"] < 0 or p["monthly"] < 0:
+                    raise ApiError(400, "Prices can't be negative")
+                with db_lock:
+                    conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('prices',?)", (json.dumps(p),))
+                    conn.commit()
+                return {"ok": True, "prices": p}
             if method == "PUT":
-                key = (self.body().get("stripe_secret_key") or "").strip()
+                key = (b.get("stripe_secret_key") or "").strip()
                 if not stripe_client.mode_of(key):
                     raise ApiError(400, "That doesn't look like a Stripe secret key. It should start with sk_test_ (or sk_live_).")
                 try:
@@ -1988,6 +2202,7 @@ class Handler(BaseHTTPRequestHandler):
                              (status, b.get("subject", d["subject"]), b.get("body", d["body"]), ident))
                 ts = now()
                 if status == "approved" and d["status"] != "approved":
+                    conn.execute("UPDATE drafts SET approved_at=? WHERE id=?", (ts, ident))
                     conn.execute("UPDATE leads SET stage='contacted', updated_at=? WHERE id=? AND stage IN ('discovered','qualified','demo')",
                                  (ts, d["lead_id"]))
                     conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
@@ -2156,6 +2371,10 @@ def main():
     if waiting:  # pick up research that was still waiting when the app last stopped
         queue_research(waiting)
     threading.Thread(target=safe_check_known_websites, daemon=True).start()
+    redo = [r["id"] for r in conn.execute("SELECT id FROM websites WHERE design_status IN ('queued','running','paused')")]
+    if redo:  # finish tailoring websites that were waiting when the app last stopped
+        queue_design(redo)
+    threading.Thread(target=followup_loop, daemon=True).start()
     server = ThreadingHTTPServer((HOST, port), Handler)
     url = f"http://localhost:{port}"
     print(f"\n  WebTheory Command Center is running at {url}")

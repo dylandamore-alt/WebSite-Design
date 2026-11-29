@@ -90,6 +90,8 @@ If chat says Claude Code isn't signed in, open Terminal, type `claude`, and sign
 - `geo.py`: finds places on the map and measures distances.
 - `lead_finder.py`: searches OpenStreetMap for businesses that need a website.
 - Every lead with an email automatically gets a **demo website** (Design Agent) and a personal **outreach email draft** (Sales Agent), written from why it needs a site. They wait in **Sales**: **Open in Gmail** puts one in your Gmail drafts, and you press Send yourself. The **🪄 Build sites + draft emails** button (or telling the Master Agent "build sites and draft emails") does it for all leads at once. This is free and doesn't use your Claude Pro limits.
+- The **Design Agent** then tailors each demo to that business (its real services, menu or treatments, its own words, real reviews, a look that suits the trade) by reading their current website and pages through Claude Code. This uses your Claude Pro limits, about one session per website.
+- **Making money:** set your setup fee and monthly price in ⚙️ Settings (default $499 + $49/month). Every email and each demo's **Claim this website** bar shows them. With Stripe connected, the button is a real checkout that charges the setup fee and starts the monthly plan. If someone hasn't replied 4 days after you send, the Sales Agent writes a follow-up draft.
 - `site_check.py`: opens a business's own website (free) to see if it's out of date, and reads any email on it.
 - `agent_ai.py`: agent chat and the Research Agent's web lookups, both through Claude Code.
 - Agents: Master Agent (COO), Lead Finder, Research, Design, Development, Quality Control, Sales, Account Manager and Finance. Right now their activity is simulated; the next step is connecting them to real Claude Code work.
