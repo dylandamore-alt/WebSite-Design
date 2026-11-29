@@ -652,10 +652,10 @@
     view.innerHTML = `
       <div class="page-head">
         <div><h1>Sales</h1><p>Drag a business card to move it along the pipeline. Click a card to edit it.</p></div>
-        <div class="toolbar"><button class="btn" id="newDraft">✉️ New email draft</button><a class="btn primary" href="#leads">+ Add lead</a></div>
+        <div class="toolbar"><button class="btn glow" id="pitchAll">🪄 Build sites + draft emails</button><button class="btn" id="newDraft">✉️ New email draft</button><a class="btn primary" href="#leads">+ Add lead</a></div>
       </div>
       <section class="card" style="margin-bottom:18px">
-        <div class="card-head"><div><h2>Outreach waiting for your approval</h2><div class="sub">Nothing is ever sent for you. Approving opens the email in your own mail app as a draft.</div></div>${pending.length ? badge("pending", pending.length + " pending") : badge("approved", "All clear")}</div>
+        <div class="card-head"><div><h2>Outreach waiting for your approval</h2><div class="sub">Nothing is ever sent for you. <b>Open in Gmail</b> puts the email in your Gmail as a draft; you press Send yourself.</div></div>${pending.length ? badge("pending", pending.length + " pending") : badge("approved", "All clear")}</div>
         <div id="drafts">${pending.length ? pending.map(draftHtml).join("") : `<div class="empty">No drafts waiting. The Sales Agent will add new ones here.</div>`}</div>
       </section>
       <div class="kanban">
@@ -692,11 +692,19 @@
 
     $$("[data-approve]", view).forEach((b) => b.addEventListener("click", async () => {
       const d = drafts.find((x) => x.id === +b.dataset.approve);
+      const gmail = b.dataset.how === "gmail";
+      // Open the window first (browsers block pop-ups opened after waiting), then record the approval.
+      if (gmail) window.open(gmailLink(d), "_blank", "noopener");
       await api("PUT", "drafts/" + d.id, { status: "approved" });
-      window.location.href = `mailto:${encodeURIComponent(d.email || "")}?subject=${encodeURIComponent(d.subject)}&body=${encodeURIComponent(d.body)}`;
-      toast("Approved. The email opened as a draft in your mail app.");
+      if (!gmail) window.location.href = `mailto:${encodeURIComponent(d.email || "")}?subject=${encodeURIComponent(d.subject)}&body=${encodeURIComponent(d.body)}`;
+      toast(gmail ? "Opened in Gmail. Close the message there and it's saved in your Drafts, or press Send." : "Approved. The email opened as a draft in your mail app.");
       tick(); setTimeout(route, 400);
     }));
+    $("#pitchAll").addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget; btn.disabled = true; btn.textContent = "Building…";
+      try { const r = await api("POST", "pitch"); toast(r.sites || r.drafts ? `Built ${r.sites} demo sites and wrote ${r.drafts} email drafts` : "Every lead with an email already has a site and a draft"); route(); }
+      catch (e) { toast(e.message); btn.disabled = false; btn.textContent = "🪄 Build sites + draft emails"; }
+    });
     $$("[data-reject]", view).forEach((b) => b.addEventListener("click", async () => {
       await api("PUT", "drafts/" + b.dataset.reject, { status: "rejected" });
       toast("Draft rejected"); route();
@@ -726,11 +734,14 @@
     }));
   }
 
+  const gmailLink = (d) => "https://mail.google.com/mail/?view=cm&fs=1&to=" + encodeURIComponent(d.email || "") +
+    "&su=" + encodeURIComponent(d.subject) + "&body=" + encodeURIComponent(d.body);
   function draftHtml(d) {
     return `<div class="draft">
       <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><div><b>${esc(d.subject)}</b><div class="muted" style="font-size:12px">To ${esc(d.contact_name || "")} ${d.email ? "&lt;" + esc(d.email) + "&gt;" : ""} · ${esc(d.business || "")}</div></div>${badge("pending", "Awaiting approval")}</div>
       <pre>${esc(d.body)}</pre>
-      <div class="toolbar"><button class="btn primary small" data-approve="${d.id}">Approve & open as draft</button><button class="btn small" data-edit-draft="${d.id}">✏️ Edit</button><button class="btn small" data-copy="${d.id}">Copy text</button><button class="btn small" data-reject="${d.id}">Reject</button>${delBtn("data-del-draft", d.id)}</div>
+      ${d.website_id ? `<div class="muted" style="font-size:13px;margin:-4px 0 8px">🌐 Demo website: <a href="/preview/${d.website_id}" target="_blank">open the demo ↗</a></div>` : ""}
+      <div class="toolbar"><button class="btn primary small" data-approve="${d.id}" data-how="gmail">✉️ Open in Gmail</button><button class="btn small" data-approve="${d.id}" data-how="mail">Open in Mail app</button><button class="btn small" data-edit-draft="${d.id}">✏️ Edit</button><button class="btn small" data-copy="${d.id}">Copy text</button><button class="btn small" data-reject="${d.id}">Reject</button>${delBtn("data-del-draft", d.id)}</div>
     </div>`;
   }
 

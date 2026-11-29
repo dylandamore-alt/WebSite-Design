@@ -629,6 +629,108 @@ def agent_note(frm, to, message):
     conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)", (frm, to, message, now()))
 
 
+# ---------------------------------------------------------------------------
+# Design + Sales agents: a demo website and an outreach email draft for every lead with an email.
+# Free (templates, no Claude usage). Drafts wait for Dylan's approval; nothing is ever sent.
+# ---------------------------------------------------------------------------
+PITCH_WORDS = re.compile(r"\b(build|make|create)\b.*\b(sites?|websites?|demos?)\b|\bdraft\b.*\bemails?\b|\b(emails?|outreach)\b.*\bdraft", re.I)
+
+
+def pitch_email(lead, details):
+    """A short, friendly outreach email that fits why this business needs a website."""
+    first = (lead.get("contact_name") or "").split()[0] if (lead.get("contact_name") or "").strip() else ""
+    hi = f"Hi {first}," if first and first[0].isalpha() else f"Hi {lead['business']} team,"
+    kind = details.get("kind") or "no_website"
+    probs = [p for p in details.get("site_problems") or [] if not p.startswith("couldn't check")]
+    city = lead.get("city") or "the area"
+    biz = lead["business"]
+    if kind == "social_only":
+        hook = (f"I came across {biz} and noticed the only place to find you online is your social media page. "
+                f"A lot of people in {city} search Google for businesses like yours and pick from the websites that come up, so they may be missing you.")
+    elif kind == "outdated_site":
+        nice = {"not mobile-friendly": "it's hard to use on a phone", "not secure (no https)": "browsers mark it \"Not secure\"",
+                "website doesn't load": "it isn't loading right now",
+                "security certificate is broken (browsers show a warning)": "browsers show a security warning before it opens"}
+        bits = [nice.get(p, p) for p in probs[:2]]
+        if any(p.startswith("last updated around") for p in probs):
+            bits = [b for b in bits if not b.startswith("last updated")] + ["it looks like it hasn't been updated in a few years"]
+        detail = " and ".join(bits[:2]) or "it's looking a bit dated"
+        hook = (f"I was looking at the {biz} website and noticed {detail}. "
+                f"Most people look a business up on their phone first, so that can cost you customers.")
+    else:
+        hook = (f"I came across {biz} and couldn't find a website for you. "
+                f"A lot of people in {city} look businesses up online before they call, so a simple site can bring in new customers.")
+    body = (f"{hi}\n\n{hook}\n\n"
+            f"I build websites for local businesses, so I went ahead and made a free demo of what a new site for {biz} could look like. "
+            f"It has your services, hours, a map, and a button customers can tap to call you.\n\n"
+            f"Want me to send you the link? There's no cost to look, and if you like it I can have it live within a week.\n\n"
+            f"Best,\nDylan\nWebTheory")
+    subject = {"outdated_site": f"A fresh website for {biz}", "social_only": f"A website for {biz}"}.get(kind, f"A free website demo for {biz}")
+    return subject, body
+
+
+def pitch_lead(lead_id):
+    """Make the demo website and the email draft for one lead, if it has an email and needs them.
+    Call WITHOUT holding db_lock. Returns (made_site, made_draft)."""
+    with db_lock:
+        r = conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
+        if not r or not r["email"] or r["stage"] in ("contacted", "converted"):
+            return False, False
+        lead = dict(r)
+        details = json.loads(lead.get("details") or "{}")
+        if details.get("kind") == "has_good_site":
+            return False, False
+        ts = now()
+        made_site = made_draft = False
+        if not conn.execute("SELECT 1 FROM websites WHERE lead_id=?", (lead_id,)).fetchone():
+            rnd = random.Random(lead_id)
+            conn.execute("INSERT INTO websites (lead_id,name,template,color,tagline,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                         (lead_id, lead["business"], rnd.choice(TEMPLATES), rnd.choice(SITE_COLORS),
+                          TAGLINES.get(lead["category"]) or "", "draft", ts, ts))
+            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                         (lead_id, "agent", "Design Agent built a demo website for this business.", ts))
+            agent_note("design", "development", f"Demo website built for {lead['business']}")
+            made_site = True
+        if not conn.execute("SELECT 1 FROM drafts WHERE lead_id=? AND status IN ('pending','approved')", (lead_id,)).fetchone():
+            subject, body = pitch_email(lead, details)
+            conn.execute("INSERT INTO drafts (lead_id,subject,body,status,created_at) VALUES (?,?,?,?,?)",
+                         (lead_id, subject, body, "pending", ts))
+            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                         (lead_id, "agent", "Sales Agent wrote an outreach email. It's waiting for your OK in Sales.", ts))
+            agent_note("sales", "master", f"Outreach draft for {lead['business']} waiting for your approval")
+            made_draft = True
+        if made_site or made_draft:
+            if STAGES.index(lead["stage"]) < STAGES.index("demo"):
+                conn.execute("UPDATE leads SET stage='demo', updated_at=? WHERE id=?", (ts, lead_id))
+            if made_draft:
+                conn.execute("UPDATE agents SET status='awaiting_approval', task='Outreach drafts need your OK', progress=100, updated_at=? WHERE key='sales'", (ts,))
+        conn.commit()
+    return made_site, made_draft
+
+
+def pitch_all():
+    """Every lead that has an email gets its demo website and email draft (skips ones already done)."""
+    with db_lock:
+        ids = [r["id"] for r in conn.execute("SELECT l.id FROM leads l WHERE l.email IS NOT NULL AND l.email != '' AND l.email NOT LIKE '%.example'"
+                                             " AND l.stage NOT IN ('contacted','converted')" + NOT_DEMO + " ORDER BY l.id")]
+    sites = drafts = 0
+    for i in ids:
+        a, b = pitch_lead(i)
+        sites += a
+        drafts += b
+    return {"sites": sites, "drafts": drafts, "leads": len(ids)}
+
+
+def pitch_summary(res):
+    if not res["sites"] and not res["drafts"]:
+        return ("Every lead with an email already has its demo website and email draft. "
+                "Find more leads, or check [Sales](#sales) for drafts waiting for your OK.")
+    return (f"Done. The **Design Agent** built **{res['sites']} demo website{'s' if res['sites'] != 1 else ''}** "
+            f"and the **Sales Agent** wrote **{res['drafts']} email draft{'s' if res['drafts'] != 1 else ''}**. "
+            "Read them in [Sales](#sales): click **Open in Gmail** to put one in your Gmail drafts, then send it yourself when you're happy. "
+            "Nothing is sent for you. The demos are in [Websites](#websites).")
+
+
 def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
     """The Master Agent sends the Lead Finder out: search the area, save new businesses, report back."""
     text = text or ""
@@ -773,7 +875,11 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
                    + "Only emails it actually sees online are saved, never guesses. "
                    "Click a pin on the [Map](#map) to see the details. Or say \"find more\" for the next batch.")
     if added:
-        queue_research([f["id"] for f in added])
+        made = [pitch_lead(f["id"]) for f in added if f["email"]]
+        if made:
+            summary += (f"\n\nFor the {len(made)} with an email, the **Design Agent** built a demo website and the **Sales Agent** "
+                        "wrote an email draft. They're waiting for your OK in [Sales](#sales).")
+        queue_research([f["id"] for f in added if not f["email"]] + [f["id"] for f in added if f["email"]])
     return {"found": len(added), "lead_ids": [f["id"] for f in added], "area": area_name, "summary": summary,
             "center": [lat, lng], "radius": searched}
 
@@ -961,6 +1067,8 @@ def research_one(lead):
         conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)", (lead["id"], "note", text, ts))
         agent_note("research", "master", f"Researched {lead['business']}" + (" (already has a good website)" if site_ok else ""))
         conn.commit()
+    if email_now and not site_ok:
+        pitch_lead(lead["id"])
 
 
 def check_known_websites():
@@ -996,11 +1104,14 @@ def check_known_websites():
             conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
                          (r["id"], "note", f"Website check ({site}): {msg}." + (f" ✉️ Email found on it: {email}." if email else ""), ts))
             conn.commit()
+        if email:
+            pitch_lead(r["id"])
 
 
 def safe_check_known_websites():
     try:
         check_known_websites()
+        pitch_all()  # every lead with an email gets its demo website and email draft
     except Exception as e:  # a background extra; never stop the app over it
         print("  (website check skipped:", str(e)[:120] + ")")
 
@@ -1291,7 +1402,7 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
-            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations", "/api/find-leads", "/api/research")):
+            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations", "/api/find-leads", "/api/research", "/api/pitch")):
                 result = self.payments_api(method, path[5:])
                 if isinstance(result, tuple):
                     self.send_json(*result)
@@ -1473,6 +1584,9 @@ class Handler(BaseHTTPRequestHandler):
                 research_state["last_error"] = None
                 queue_research(ids)
                 return {"queued": len(ids), **research_status()}
+        if parts[0] == "pitch" and method == "POST":
+            res = pitch_all()
+            return {**res, "summary": pitch_summary(res)}
         if parts[0] == "find-leads" and method == "POST":
             b = self.body()
             text = (b.get("text") or "").strip()
@@ -1509,6 +1623,17 @@ class Handler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key=? AND status!='working'",
                                  ("Chatting with you", now(), key))
                     conn.commit()
+                if key in ("master", "design", "sales", "development") and PITCH_WORDS.search(message):
+                    with db_lock:
+                        agent_note("master", "design", "Build demo websites for every lead with an email")
+                        agent_note("master", "sales", "Draft outreach emails for every lead with an email")
+                        conn.commit()
+                    reply = pitch_summary(pitch_all())
+                    with db_lock:
+                        cur = conn.execute("INSERT INTO chat_messages (agent_key,role,text,created_at) VALUES (?,?,?,?)",
+                                           (key, "assistant", reply, now()))
+                        conn.commit()
+                        return dict(conn.execute("SELECT * FROM chat_messages WHERE id=?", (cur.lastrowid,)).fetchone())
                 if key in ("master", "research", "lead_finder") and RESEARCH_WORDS.search(message):
                     with db_lock:
                         low = message.lower()
@@ -1848,7 +1973,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
             if method == "GET":
                 return rows(conn.execute(
-                    "SELECT d.*, l.business, l.email, l.contact_name FROM drafts d LEFT JOIN leads l ON l.id=d.lead_id "
+                    "SELECT d.*, l.business, l.email, l.contact_name, (SELECT id FROM websites w WHERE w.lead_id=d.lead_id LIMIT 1) website_id"
+                    " FROM drafts d LEFT JOIN leads l ON l.id=d.lead_id "
                     "ORDER BY d.status='pending' DESC, d.id DESC"))
             if method == "PUT" and ident:
                 b = self.body()
