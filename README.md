@@ -26,12 +26,16 @@ You can also double-click **`start.command`** in Finder. (The first time, macOS 
 | **Overview** | Leads discovered, qualified businesses, websites built and monthly revenue. A live mini map of your agents, the sales pipeline and a live feed. |
 | **Leads** | Your built-in CRM. Search and filter every business, click one to see details, change its stage, add notes, or create a demo website for it. |
 | **Websites** | Demo websites for leads, previewed right on your Mac. Run a QA check and mark a site "Ready to show" or "Live". |
-| **Map** | Every lead on a real map, colored by stage. The circle shows your search area; the list on the right shows who's in range, nearest first. Click a dot to open that lead. **Search this map area** saves whatever you're looking at as a new place. |
+| **Map** | Every lead on a real map, colored by stage. The circle shows your search area; the list on the right shows who's in range, nearest first. Everything is clickable: a dot shows the business with its phone, directions, stage and an Open button; an empty spot lets you find businesses there, add a lead or search around it; the legend hides or shows stages; drag the center pin to move your area. **🔎 Find leads in this area** sends the Lead Finder out. |
 | **Sales** | Drag businesses through Discovered → Qualified → Demo created → Contacted → Converted. Outreach emails wait here for your approval. Approving opens the email **as a draft in your own mail app**; nothing is ever sent for you. |
 | **Agents** | A 3D neural "brain": the Master Agent floats in the middle and your 8 specialist agents orbit around it, linked by glowing "strings of memory". When work moves from one agent to another, a pulse of light travels along the string. Drag to spin it, scroll to zoom, and click an agent to select it. **Open agent ›** goes inside that agent, where you can chat with it and edit its instructions, tasks, settings and history. |
 | **Finances** | Revenue, expenses, profit and recurring income, a 6-month chart, and a place to add income or expenses. |
 
 The **Live** button in the top right turns the agent activity simulation on or off.
+
+### Finding real leads
+
+Tell the **Master Agent** (or the Lead Finder) something like *"find leads"*, *"find plumbers in Boulder, CO within 15 miles"* or *"find more"*. The Lead Finder searches OpenStreetMap (free, no account) for local businesses in your area that have **no website listed**, skips chains, and saves each one as a lead with its address, phone, opening hours and why it's a good lead. They appear as pins on the Map, and the Master Agent replies with a list of where they are. The **Find new leads** button on Overview and **🔎 Find leads in this area** on the Map do the same thing. Finding leads doesn't use your Claude Pro limits.
 
 ### Choosing your area (📍 at the top)
 
@@ -80,6 +84,7 @@ If chat says Claude Code isn't signed in, open Terminal, type `claude`, and sign
   - `static/neural.js`: the animated agent network.
   - `static/vendor/leaflet/`: the map library ([Leaflet](https://leafletjs.com), BSD-2 license). Map tiles come from OpenStreetMap.
 - `geo.py`: finds places on the map and measures distances.
+- `lead_finder.py`: searches OpenStreetMap for businesses without a website.
 - Agents: Master Agent (COO), Lead Finder, Research, Design, Development, Quality Control, Sales, Account Manager and Finance. Right now their activity is simulated; the next step is connecting them to real Claude Code work.
 
 ## Screenshots

@@ -93,7 +93,7 @@
     }
     window.scrollTo(0, 0);
   }
-  window.addEventListener("hashchange", route);
+  window.addEventListener("hashchange", () => { closeDrawer(); state.mapView = null; route(); });
 
   // ---------- live feed + simulation ----------
   function feedItem(ev) {
@@ -295,11 +295,7 @@
     paintList();
     refreshAgentWidgets = () => { if ($("#agentList")) paintList(); };
 
-    $("#findLeads").addEventListener("click", async () => {
-      await api("PUT", "agents/lead_finder", { status: "working", task: "Researching local businesses" });
-      toast("Lead Finder activated. Watch the strings light up.");
-      tick();
-    });
+    $("#findLeads").addEventListener("click", (e) => findLeads(e.currentTarget));
   }
 
   function kpi(label, value, delta, accent, icon, href) {
@@ -373,10 +369,10 @@
     $("#addLead").addEventListener("click", () => leadForm(null, () => route()));
   }
 
-  function leadForm(lead, done) {
-    const l = lead || {};
+  function leadForm(lead, done, preset) {
+    const l = lead || preset || {};
     const card = openModal(`
-      <h2 style="margin-bottom:16px">${lead ? "Edit lead" : "Add a lead"}</h2>
+      <h2 style="margin-bottom:16px">${lead ? "Edit lead" : "Add a lead"}</h2>${!lead && preset && preset.lat != null ? `<p class="muted" style="margin:-8px 0 14px">📍 It goes where you clicked on the map.</p>` : ""}
       <form class="form" id="leadForm">
         <label>Business name<input class="input" name="business" required value="${esc(l.business)}"></label>
         <div class="pair">
@@ -412,7 +408,7 @@
       data.monthly_fee = +data.monthly_fee || 0;
       try {
         if (lead) await api("PUT", "leads/" + lead.id, data);
-        else await api("POST", "leads", data);
+        else await api("POST", "leads", preset && preset.lat != null ? { ...data, lat: preset.lat, lng: preset.lng } : data);
         closeModal();
         toast(lead ? "Lead saved" : "Lead added");
         done && done();
@@ -1025,11 +1021,13 @@
 
   // ---------- chat component (used on agent pages and in the chat drawer) ----------
   function mountChat(el, agent, messages) {
-    const fmt = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>");
+    const fmt = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\[([^\]]+)\]\((#[\w\/?=&-]+)\)/g, '<a href="$2">$1</a>').replace(/\n/g, "<br>");
     const bubble = (m) => `<div class="msg ${m.role}">${m.role === "assistant" ? `<span class="who" style="background:${esc(agent.color)}">${esc(agentInitials(agent))}</span>` : ""}<div class="b">${fmt(m.text)}</div></div>`;
     const starters = agent.key === "master"
-      ? ["What should I focus on today?", "How is the business doing?", "Which leads look most promising?"]
-      : ["What are you working on?", "What should we do next?", "Give me 3 ideas to get more customers"];
+      ? ["Find new leads in my area", "What should I focus on today?", "Which leads look most promising?"]
+      : agent.key === "lead_finder"
+        ? ["Find new leads in my area", "Find restaurants without a website", "Find more"]
+        : ["What are you working on?", "What should we do next?", "Give me 3 ideas to get more customers"];
     el.innerHTML = `
       <div class="chat-log">${messages.length ? messages.map(bubble).join("") : `<div class="chat-empty">Say hi to ${esc(agent.name)}. It can see your live dashboard numbers.</div>`}</div>
       <div class="chips chat-starters">${starters.map((q) => `<button class="chip" type="button">${esc(q)}</button>`).join("")}</div>
@@ -1049,6 +1047,7 @@
         $(".typing", log)?.remove();
         log.insertAdjacentHTML("beforeend", bubble(reply));
         tick();
+        if (reply.leads_found) leadsArrived(reply.leads_found);
       } catch (e) {
         $(".typing", log)?.remove();
         log.insertAdjacentHTML("beforeend", `<div class="msg error"><div class="b">⚠️ ${esc(e.message)}</div></div>`);
@@ -1324,35 +1323,81 @@
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#locPop").hidden) toggleLocPop(false); });
   window.addEventListener("hashchange", () => toggleLocPop(false));
 
+
   // ======================================================================
-  // MAP TAB
+  // FINDING REAL LEADS (Master Agent -> Lead Finder -> pins on the map)
+  // ======================================================================
+  async function leadsArrived(n) {
+    toast(`📍 ${n} new ${n === 1 ? "lead" : "leads"} pinned on the map`);
+    await loadLocations();
+    const tab = location.hash.replace("#", "").split("?")[0] || "overview";
+    if (["map", "leads", "overview"].includes(tab)) { state.mapView = null; route(); }
+  }
+  const fmtReport = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\[([^\]]+)\]\((#[\w\/?=&-]+)\)/g, '<a href="$2" data-close>$1</a>').replace(/\n/g, "<br>");
+  async function findLeads(btn, body = {}) {
+    const label = btn ? btn.innerHTML : "";
+    if (btn) { btn.disabled = true; btn.innerHTML = "🔎 Lead Finder is searching…"; }
+    toast("Lead Finder is searching the map. This can take up to a minute.");
+    tick();
+    try {
+      const r = await api("POST", "find-leads", body);
+      const card = openModal(`
+        <div style="display:flex;justify-content:space-between;align-items:center"><h2>${r.found ? `📍 ${r.found} new ${r.found === 1 ? "lead" : "leads"} found` : "No new leads this time"}</h2><button class="btn ghost" data-close aria-label="Close">✕</button></div>
+        <div class="hunt-report">${fmtReport(r.summary)}</div>
+        <div class="toolbar" style="justify-content:flex-end;margin-top:14px">
+          <button class="btn" id="huntMore">Find more</button>
+          ${r.found ? `<a class="btn primary" href="#map" data-close>See them on the map</a>` : ""}
+        </div>`);
+      $("#huntMore", card).addEventListener("click", (e) => { closeModal(); findLeads(null, { ...body, text: body.text || "find more" }); });
+      if (r.found) leadsArrived(r.found);
+    } catch (e) {
+      toast(e.message);
+      if (/Pick an area/.test(e.message)) toggleLocPop(true);
+    } finally {
+      if (btn && btn.isConnected) { btn.disabled = false; btn.innerHTML = label; }
+      tick();
+    }
+  }
+
+  // ======================================================================
+  // MAP TAB (every dot, row, legend chip and spot on the map does something)
   // ======================================================================
   const STAGE_COLOR = { discovered: "#64748b", qualified: "#0891b2", demo: "#7c3aed", contacted: "#ea580c", converted: "#4f46e5" };
+  state.mapHidden = new Set();
+  const MI = 1609.34;
+  const where = (l) => [l.category, l.city].filter(Boolean).join(" · ");
+
   async function renderMap(view) {
     await loadLocations();
     const a = activeLoc();
+    const viewKey = a ? `${a.id}:${a.lat}:${a.lng}:${a.radius}` : "all";
     const leads = await api("GET", "leads?area=all");
+    const byId = Object.fromEntries(leads.map((l) => [l.id, l]));
     const placed = leads.filter((l) => l.lat != null && l.lng != null);
-    const inRange = a ? placed.filter((l) => l.distance != null && l.distance <= a.radius).sort((x, y) => x.distance - y.distance) : placed;
-    const unplaced = leads.length - placed.length;
+    const unplaced = leads.filter((l) => l.lat == null || l.lng == null);
+    const inArea = (l) => !a || (l.distance != null && l.distance <= a.radius);
+    const shown = (l) => !state.mapHidden.has(l.stage);
+    let placing = null; // {kind:"new"} or {kind:"lead", id}
 
     view.innerHTML = `
       <div class="page-head">
-        <div><h1>Map</h1><p>${a ? `Businesses within <b>${Math.round(a.radius)} miles</b> of <b>${esc(a.name)}</b>.` : "Every business the agents found. Pick a place at the top to focus on one area."}</p></div>
-        <div class="toolbar"><button class="btn" id="useArea" title="Save the middle of the map as a place">📍 Search this map area</button></div>
+        <div><h1>Map</h1><p>${a
+          ? `Businesses within <button class="linkish" id="mapRadius">${Math.round(a.radius)} miles</button> of <button class="linkish" id="mapPlace">${esc(a.name)}</button>. Click anything on the map.`
+          : `Every business the agents found. <button class="linkish" id="mapPlace">Pick an area</button> to focus on one place.`}</p></div>
+        <div class="toolbar">
+          <button class="btn glow" id="huntArea" title="The Lead Finder searches this area for businesses with no website">🔎 Find leads in this area</button>
+          <button class="btn" id="addOnMap" title="Click the map where the business is">＋ Add a lead on the map</button>
+          <button class="btn" id="useArea" title="Save what you're looking at as a place">📍 Search this map area</button>
+        </div>
       </div>
+      <div class="map-banner" id="mapBanner" hidden><span id="mapBannerText"></span><button class="btn small" id="mapBannerCancel">Cancel</button></div>
       <div class="map-layout">
         <div class="card map-card"><div id="leadMap" class="lead-map" role="region" aria-label="Map of leads"></div>
-          <div class="map-legend">${STAGES.map(([k, l]) => `<span><i style="background:${STAGE_COLOR[k]}"></i>${l}</span>`).join("")}${unplaced ? `<span class="muted">${unplaced} not on the map yet (no address)</span>` : ""}</div>
+          <div class="map-legend" id="mapLegend"></div>
         </div>
         <div class="card map-side">
-          <div class="card-head"><h3>${a ? "In range" : "All leads"} <span class="muted">(${inRange.length})</span></h3></div>
-          <div class="map-list" id="mapList">${inRange.length ? inRange.map((l) => `
-            <button class="map-item" data-lead="${l.id}">
-              <i style="background:${STAGE_COLOR[l.stage] || "#64748b"}"></i>
-              <span class="nm"><b>${esc(l.business)}</b><small>${esc([l.category, l.city].filter(Boolean).join(" · "))}</small></span>
-              <span class="ds">${l.distance != null && a ? miles(l.distance) : STAGE_LABEL[l.stage] || ""}</span>
-            </button>`).join("") : `<div class="empty">No businesses in this area yet.<br>Try a bigger range at the top, or add leads here.</div>`}</div>
+          <div class="card-head"><h3 id="mapListHead"></h3></div>
+          <div class="map-list" id="mapList"></div>
         </div>
       </div>`;
 
@@ -1362,58 +1407,224 @@
       maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>',
     }).addTo(map);
     state.maps.push({ setAgents() {}, fire() {}, destroy() { map.remove(); state.mapPreviewRadius = null; } });
+    map.on("moveend", () => { state.mapView = { key: viewKey, center: map.getCenter(), zoom: map.getZoom() }; });
 
+    // ----- dots -----
     const markers = {};
-    placed.forEach((l) => {
-      const out = a && !(l.distance <= a.radius);
-      const m = L.circleMarker([l.lat, l.lng], {
-        radius: out ? 5 : 8, weight: 2, color: "#fff", fillColor: STAGE_COLOR[l.stage] || "#64748b", fillOpacity: out ? 0.35 : 0.95,
-      }).addTo(map);
-      m.bindPopup(`<div class="map-pop"><b>${esc(l.business)}</b><div>${esc([l.category, l.city].filter(Boolean).join(" · "))}</div>
-        <div>${badge(l.stage, STAGE_LABEL[l.stage])}${l.distance != null && a ? ` <span class="muted">${miles(l.distance)} away</span>` : ""}</div>
-        <button class="btn small primary" data-open-lead="${l.id}">Open lead</button></div>`);
+    const dotStyle = (l) => ({ radius: inArea(l) ? 8 : 5, weight: 2, color: "#fff", fillColor: STAGE_COLOR[l.stage] || "#64748b", fillOpacity: inArea(l) ? 0.95 : 0.4 });
+    const leadPopup = (l) => `<div class="map-pop" data-lead-pop="${l.id}">
+        <b class="pop-title">${esc(l.business)}</b>
+        <div class="muted">${esc(where(l))}${l.distance != null && a ? ` · ${miles(l.distance)} away` : ""}</div>
+        ${l.address ? `<div>${esc(l.address)}</div>` : ""}
+        <label class="pop-stage">Stage <select class="input mini" data-act="stage">${STAGES.map(([k, v]) => `<option value="${k}" ${l.stage === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+        <div class="pop-links">
+          ${l.phone ? `<a href="tel:${esc(l.phone)}">📞 ${esc(l.phone)}</a>` : ""}
+          ${l.email ? `<a href="mailto:${esc(l.email)}">✉️ Email</a>` : ""}
+          <a href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}" target="_blank" rel="noopener">🧭 Directions</a>
+        </div>
+        <div class="pop-actions">
+          <button class="btn small primary" data-act="open">Open lead</button>
+          <button class="btn small" data-act="edit">✏️ Edit</button>
+          ${l.website_id ? `<a class="btn small" href="/preview/${l.website_id}" target="_blank">Website ↗</a>` : ""}
+          <button class="btn small" data-act="move">Move pin</button>
+        </div></div>`;
+    function addDot(l) {
+      const m = L.circleMarker([l.lat, l.lng], { ...dotStyle(l), bubblingMouseEvents: false });
+      m.bindTooltip(esc(l.business), { direction: "top", offset: [0, -6] });
+      m.bindPopup(() => leadPopup(byId[l.id]), { minWidth: 260 });
       markers[l.id] = m;
-    });
-    map.on("popupopen", (e) => {
-      const b = e.popup.getElement().querySelector("[data-open-lead]");
-      b && b.addEventListener("click", () => showLead(+b.dataset.openLead, () => route()));
-    });
-
-    let circle = null;
-    if (a) {
-      circle = L.circle([a.lat, a.lng], { radius: a.radius * 1609.34, color: "#6366f1", weight: 2, fillColor: "#6366f1", fillOpacity: 0.07, dashArray: "6 6" }).addTo(map);
-      L.marker([a.lat, a.lng], { title: a.name, icon: L.divIcon({ className: "", html: '<div class="map-center"></div>', iconSize: [18, 18], iconAnchor: [9, 9] }) }).addTo(map);
-      map.fitBounds(L.latLng(a.lat, a.lng).toBounds(a.radius * 1609.34 * 2), { padding: [20, 20] });
-      state.mapPreviewRadius = (mi) => circle.setRadius(mi * 1609.34);
-    } else if (placed.length) {
-      map.fitBounds(L.latLngBounds(placed.map((l) => [l.lat, l.lng])), { padding: [30, 30], maxZoom: 13 });
-    } else {
-      map.setView([39.5, -98.35], 4);
+      if (shown(l)) m.addTo(map);
     }
-    setTimeout(() => map.invalidateSize(), 50);
+    placed.forEach(addDot);
 
-    $$(".map-item").forEach((b) => {
-      b.addEventListener("click", () => { const m = markers[b.dataset.lead]; if (m) { map.setView(m.getLatLng(), Math.max(map.getZoom(), 12)); m.openPopup(); } });
-      b.addEventListener("dblclick", () => showLead(+b.dataset.lead, () => route()));
+    // ----- the search area -----
+    let circle = null, pin = null;
+    if (a) {
+      circle = L.circle([a.lat, a.lng], { radius: a.radius * MI, color: "#6366f1", weight: 2, fillColor: "#6366f1", fillOpacity: 0.07, dashArray: "6 6" }).addTo(map);
+      pin = L.marker([a.lat, a.lng], { draggable: true, title: a.name + " (drag to move the area)", icon: L.divIcon({ className: "", html: '<div class="map-center"></div>', iconSize: [18, 18], iconAnchor: [9, 9] }) }).addTo(map);
+      pin.bindTooltip("Drag to move your search area", { direction: "top", offset: [0, -10] });
+      pin.on("drag", (e) => circle.setLatLng(e.target.getLatLng()));
+      pin.on("dragend", async (e) => {
+        const p = e.target.getLatLng();
+        await api("PUT", "locations/" + a.id, { lat: p.lat, lng: p.lng });
+        toast("Search area moved");
+        state.mapView = { key: `${a.id}:${p.lat}:${p.lng}:${a.radius}`, center: map.getCenter(), zoom: map.getZoom() };
+        await loadLocations(); route();
+      });
+      pin.on("click", () => spotPopup(pin.getLatLng()));
+      state.mapPreviewRadius = (mi) => circle.setRadius(mi * MI);
+    }
+    // Zoom to your area. Done again once the page has its final size, so the map never starts
+    // zoomed out to the whole world (until you move it yourself).
+    let touched = false;
+    const saved = state.mapView && state.mapView.key === viewKey ? state.mapView : null;
+    const fit = () => {
+      if (touched) return;
+      map.invalidateSize();
+      if (saved) map.setView(saved.center, saved.zoom);
+      else if (a) map.fitBounds(L.latLng(a.lat, a.lng).toBounds(a.radius * MI * 2), { padding: [20, 20] });
+      else if (placed.length) map.fitBounds(L.latLngBounds(placed.map((l) => [l.lat, l.lng])), { padding: [30, 30], maxZoom: 13 });
+      else map.setView([39.5, -98.35], 4);
+    };
+    fit();
+    ["mousedown", "wheel", "touchstart", "keydown"].forEach((ev) => $("#leadMap").addEventListener(ev, () => { touched = true; }, { once: true, passive: true }));
+    [50, 300, 1000].forEach((ms) => setTimeout(fit, ms));
+    if (window.ResizeObserver) {
+      const ro = new ResizeObserver(() => fit());
+      ro.observe($("#leadMap"));
+      state.maps.push({ setAgents() {}, fire() {}, destroy() { ro.disconnect(); } });
+    }
+
+    // ----- clicking an empty spot (or inside the circle) -----
+    function spotPopup(ll) {
+      const inside = a && map.distance(ll, [a.lat, a.lng]) <= a.radius * MI;
+      const count = placed.filter(inArea).length;
+      L.popup({ minWidth: 220 }).setLatLng(ll).setContent(`<div class="map-pop">
+        ${inside ? `<b class="pop-title">${esc(a.name)}</b>
+          <div class="muted">${count} businesses within ${Math.round(a.radius)} mi</div>
+          <div class="pop-range"><button class="btn small" data-act="radius" data-d="-5">− 5 mi</button><b>${Math.round(a.radius)} mi</b><button class="btn small" data-act="radius" data-d="5">+ 5 mi</button></div>
+          <hr>` : ""}
+        <div class="muted">This spot</div>
+        <div class="pop-actions">
+          <button class="btn small primary" data-act="hunt-here" data-lat="${ll.lat}" data-lng="${ll.lng}">🔎 Find businesses around here</button>
+          <button class="btn small" data-act="add-here" data-lat="${ll.lat}" data-lng="${ll.lng}">＋ Add a lead here</button>
+          <button class="btn small" data-act="search-here" data-lat="${ll.lat}" data-lng="${ll.lng}">📍 Search around here</button>
+          ${a ? `<button class="btn small" data-act="all-areas">Show all areas</button>` : ""}
+        </div></div>`).openOn(map);
+    }
+    map.on("click", (e) => {
+      if (placing) return placeAt(e.latlng);
+      spotPopup(e.latlng);
+    });
+    if (circle) circle.on("click", (e) => { L.DomEvent.stop(e); if (placing) placeAt(e.latlng); else spotPopup(e.latlng); });
+
+    // ----- buttons inside popups -----
+    $("#leadMap").addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-act]");
+      if (!b || b.tagName === "SELECT") return;
+      const pop = b.closest("[data-lead-pop]");
+      const l = pop && byId[+pop.dataset.leadPop];
+      const act = b.dataset.act;
+      if (act === "open") showLead(l.id, () => route());
+      else if (act === "edit") leadForm(l, () => route());
+      else if (act === "move") { map.closePopup(); startPlacing({ kind: "lead", id: l.id }); }
+      else if (act === "radius") {
+        const r = Math.max(1, Math.min(250, Math.round(a.radius) + +b.dataset.d));
+        await api("PUT", "locations/" + a.id, { radius: r });
+        toast(`Range is now ${r} miles`); state.mapView = null;
+        await loadLocations(); route();
+      } else if (act === "add-here") { map.closePopup(); leadForm(null, () => route(), { lat: +b.dataset.lat, lng: +b.dataset.lng }); }
+      else if (act === "hunt-here") { map.closePopup(); findLeads($("#huntArea"), { lat: +b.dataset.lat, lng: +b.dataset.lng, radius: 3, text: "" }); }
+      else if (act === "search-here") { map.closePopup(); saveArea(L.latLng(+b.dataset.lat, +b.dataset.lng)); }
+      else if (act === "all-areas") { map.closePopup(); state.mapView = null; switchLocation(null); }
+    });
+    $("#leadMap").addEventListener("change", async (e) => {
+      const sel = e.target.closest('[data-act="stage"]');
+      if (!sel) return;
+      const l = byId[+sel.closest("[data-lead-pop]").dataset.leadPop];
+      await api("PUT", "leads/" + l.id, { stage: sel.value });
+      l.stage = sel.value;
+      markers[l.id].setStyle(dotStyle(l));
+      if (!shown(l)) markers[l.id].remove();
+      paintSide();
+      toast("Moved to " + STAGE_LABEL[sel.value]);
     });
 
-    $("#useArea").addEventListener("click", () => {
-      const c = map.getCenter(), b = map.getBounds();
-      const r = Math.max(1, Math.round(map.distance(c, [b.getNorth(), c.lng]) / 1609.34));
+    // ----- placing a pin (new lead, or moving one) -----
+    function startPlacing(p) {
+      placing = p;
+      const name = p.kind === "lead" ? byId[p.id].business : "the new business";
+      $("#mapBannerText").textContent = `Click the map where ${name} is.`;
+      $("#mapBanner").hidden = false;
+      $("#leadMap").classList.add("placing");
+    }
+    function stopPlacing() { placing = null; $("#mapBanner").hidden = true; $("#leadMap").classList.remove("placing"); }
+    async function placeAt(ll) {
+      const p = placing; stopPlacing();
+      if (p.kind === "new") return leadForm(null, () => route(), { lat: ll.lat, lng: ll.lng });
+      await api("PUT", "leads/" + p.id, { lat: ll.lat, lng: ll.lng });
+      toast(byId[p.id].business + " is on the map");
+      route();
+    }
+    $("#mapBannerCancel").addEventListener("click", stopPlacing);
+    $("#addOnMap").addEventListener("click", () => startPlacing({ kind: "new" }));
+    const onEsc = (e) => { if (e.key === "Escape" && placing) stopPlacing(); };
+    document.addEventListener("keydown", onEsc);
+    state.maps.push({ setAgents() {}, fire() {}, destroy() { document.removeEventListener("keydown", onEsc); } });
+
+    // ----- legend (click a stage to hide/show it) and side list -----
+    function paintSide() {
+      const counts = {};
+      placed.filter(inArea).forEach((l) => (counts[l.stage] = (counts[l.stage] || 0) + 1));
+      $("#mapLegend").innerHTML = STAGES.map(([k, lab]) => `<button class="leg ${state.mapHidden.has(k) ? "off" : ""}" data-stage="${k}" title="Click to ${state.mapHidden.has(k) ? "show" : "hide"} ${lab}"><i style="background:${STAGE_COLOR[k]}"></i>${lab}<span class="n">${counts[k] || 0}</span></button>`).join("")
+        + (unplaced.length ? `<button class="leg warn" id="showUnplaced">⚠️ ${unplaced.length} not on the map yet</button>` : "");
+      $$("#mapLegend [data-stage]").forEach((b) => b.addEventListener("click", () => {
+        const k = b.dataset.stage;
+        state.mapHidden.has(k) ? state.mapHidden.delete(k) : state.mapHidden.add(k);
+        placed.filter((l) => l.stage === k).forEach((l) => (shown(l) ? markers[l.id].addTo(map) : markers[l.id].remove()));
+        paintSide();
+      }));
+      $("#showUnplaced")?.addEventListener("click", showUnplaced);
+
+      const list = placed.filter((l) => inArea(l) && shown(l)).sort((x, y) => (x.distance ?? 0) - (y.distance ?? 0) || x.business.localeCompare(y.business));
+      $("#mapListHead").innerHTML = `${a ? "In range" : "All leads"} <span class="muted">(${list.length})</span>`;
+      $("#mapList").innerHTML = list.length ? list.map((l) => `
+        <div class="map-item" data-lead="${l.id}" role="button" tabindex="0" title="Show on the map">
+          <i style="background:${STAGE_COLOR[l.stage] || "#64748b"}"></i>
+          <span class="nm"><b>${esc(l.business)}</b><small>${esc(where(l))}</small></span>
+          <span class="ds">${l.distance != null && a ? miles(l.distance) : esc(STAGE_LABEL[l.stage] || "")}</span>
+          <button class="btn small ghost" data-open="${l.id}" title="Open ${esc(l.business)}">Open ›</button>
+        </div>`).join("") : `<div class="empty">Nothing to show here.<br>${a ? `<button class="linkish" id="widen">Make the range bigger</button>` : ""}${state.mapHidden.size ? ` <button class="linkish" id="showAllStages">Show every stage</button>` : ""}</div>`;
+      $$("#mapList .map-item").forEach((r) => {
+        const go = () => { const m = markers[r.dataset.lead]; map.setView(m.getLatLng(), Math.max(map.getZoom(), 13)); m.openPopup(); };
+        r.addEventListener("click", (e) => { if (!e.target.closest("[data-open]")) go(); });
+        r.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+        r.addEventListener("mouseenter", () => markers[r.dataset.lead].setStyle({ radius: 11, weight: 3 }));
+        r.addEventListener("mouseleave", () => markers[r.dataset.lead].setStyle(dotStyle(byId[r.dataset.lead])));
+      });
+      $$("#mapList [data-open]").forEach((b) => b.addEventListener("click", () => showLead(+b.dataset.open, () => route())));
+      $("#widen")?.addEventListener("click", async () => { await api("PUT", "locations/" + a.id, { radius: Math.min(250, Math.round(a.radius) + 25) }); state.mapView = null; await loadLocations(); route(); });
+      $("#showAllStages")?.addEventListener("click", () => { state.mapHidden.clear(); placed.forEach((l) => markers[l.id].addTo(map)); paintSide(); });
+    }
+    paintSide();
+
+    function showUnplaced() {
+      const card = openModal(`
+        <div style="display:flex;justify-content:space-between;align-items:center"><h2>Not on the map yet</h2><button class="btn ghost" data-close aria-label="Close">✕</button></div>
+        <p class="muted">These leads have no address the map could find. Put a pin where they are, or add their address.</p>
+        <div class="map-list">${unplaced.map((l) => `
+          <div class="map-item" style="cursor:default"><i style="background:${STAGE_COLOR[l.stage]}"></i>
+            <span class="nm"><b>${esc(l.business)}</b><small>${esc(where(l)) || "No city"}</small></span>
+            <span class="ds"></span>
+            <span class="row-actions"><button class="btn small" data-pin="${l.id}">📍 Place on map</button><button class="btn small ghost" data-edit="${l.id}">✏️ Add address</button></span>
+          </div>`).join("")}</div>`);
+      $$("[data-pin]", card).forEach((b) => b.addEventListener("click", () => { closeModal(); startPlacing({ kind: "lead", id: +b.dataset.pin }); }));
+      $$("[data-edit]", card).forEach((b) => b.addEventListener("click", () => { closeModal(); leadForm(byId[+b.dataset.edit], () => setTimeout(route, 2500)); }));
+    }
+
+    // ----- header controls -----
+    $("#mapPlace").addEventListener("click", async (e) => { e.stopPropagation(); await loadLocations(); toggleLocPop(true); });
+    $("#mapRadius")?.addEventListener("click", async (e) => { e.stopPropagation(); await loadLocations(); toggleLocPop(true); setTimeout(() => $("#locRange")?.focus(), 50); });
+    function saveArea(c) {
+      const b = map.getBounds();
+      const r = Math.max(1, Math.min(100, Math.round(map.distance(map.getCenter(), [b.getNorth(), map.getCenter().lng]) / MI)));
       formModal({
-        title: "Search this map area",
+        title: "Search this area",
         fields: [
           { name: "name", label: "Name for this place", value: "Map area", required: true },
-          { name: "radius", label: "Range (miles)", type: "number", value: Math.min(100, r) },
+          { name: "radius", label: "Range (miles)", type: "number", value: r },
         ],
         submit: "Save and switch",
         onSubmit: async (d) => {
-          await api("POST", "locations", { lat: c.lat, lng: c.lng, name: d.name, radius: +d.radius || r });
-          toast("Now searching " + d.name);
+          const w = L.latLng(c.lat, c.lng).wrap();
+          await api("POST", "locations", { lat: w.lat, lng: w.lng, name: d.name, radius: +d.radius || r });
+          toast("Now searching " + d.name); state.mapView = null;
           await loadLocations(); route();
         },
       });
-    });
+    }
+    $("#useArea").addEventListener("click", () => saveArea(map.getCenter()));
+    $("#huntArea").addEventListener("click", (e) => findLeads(e.currentTarget));
   }
 
   // ---------- start ----------

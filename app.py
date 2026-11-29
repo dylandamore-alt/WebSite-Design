@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, urlparse
 
 import agent_ai
 import geo
+import lead_finder
 import site_builder
 import stripe_client
 
@@ -215,7 +216,7 @@ CREATE TABLE IF NOT EXISTS stripe_payments (
 # Columns added after the first version. Older databases get them automatically.
 NEW_COLUMNS = {
     "agents": [("instructions", "TEXT")],
-    "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT"), ("lat", "REAL"), ("lng", "REAL")],
+    "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT"), ("lat", "REAL"), ("lng", "REAL"), ("osm_id", "TEXT")],
 }
 
 
@@ -554,6 +555,178 @@ def geocode_lead_later(lead_id):
     threading.Thread(target=work, daemon=True).start()
 
 
+
+# ---------------------------------------------------------------------------
+# Real lead finding (OpenStreetMap). Used by the chat and the "Find leads" buttons.
+# ---------------------------------------------------------------------------
+LEAD_WORDS = re.compile(r"\b(find|get|search|look(?:ing)?\s+for|hunt|pull|grab|bring|scout|locate|discover|need|want|more)\b", re.I)
+LEAD_NOUNS = re.compile(r"\b(leads?|business(?:es)?|clients?|customers?|compan(?:y|ies)|prospects?|shops?|stores?|places)\b", re.I)
+
+
+MORE_WORDS = re.compile(r"^\W*(?:ok(?:ay)?|yes|yeah|sure|please|go|great|cool|nice)?[\s,!.]*(?:find|get|show|give me|search|look for)?\s*(?:me\s+)?(?:some\s+)?(?:more|again|another batch|next batch|keep going|next \d+)\b", re.I)
+
+
+def last_hunt():
+    with db_lock:
+        r = conn.execute("SELECT value FROM settings WHERE key='last_hunt'").fetchone()
+    return r["value"] if r else None
+
+
+def wants_more(text):
+    return bool(MORE_WORDS.search(text or "")) and last_hunt() is not None
+
+
+def wants_leads(text):
+    t = text or ""
+    if wants_more(t):
+        return True
+    if re.search(r"\b(how|why|what is|explain)\b", t, re.I) and "?" in t and not re.search(r"\b(find|get)\s+(me\s+)?(some|more|new)?\s*leads\b", t, re.I):
+        return False
+    return bool(LEAD_WORDS.search(t) and (LEAD_NOUNS.search(t) or lead_finder.tags_for(t)))
+
+
+def place_in(text):
+    m = re.search(r"\b(?:in|near|around|by)\s+([A-Za-z0-9][A-Za-z0-9 ,.'-]{1,60}?)\s*(?:within\b|$|[.?!;]|\bthat\b|\bwith\b|\bwho\b)", text or "", re.I)
+    if not m:
+        return None
+    place = m.group(1).strip(" ,.")
+    if place.lower() in ("my area", "the area", "this area", "town", "here", "range", "my range", "the map", "my city"):
+        return None
+    return place
+
+
+def set_active_location(name, lat, lng, radius):
+    with db_lock:
+        same = conn.execute("SELECT id FROM locations WHERE name=? AND abs(lat-?)<0.01 AND abs(lng-?)<0.01", (name[:80], lat, lng)).fetchone()
+        if same:
+            lid = same["id"]
+            conn.execute("UPDATE locations SET radius=? WHERE id=?", (radius, lid))
+        else:
+            lid = conn.execute("INSERT INTO locations (name,lat,lng,radius,created_at) VALUES (?,?,?,?,?)",
+                               (name[:80], lat, lng, radius, now())).lastrowid
+        conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('active_location',?)", (str(lid),))
+        conn.commit()
+        return dict(conn.execute("SELECT * FROM locations WHERE id=?", (lid,)).fetchone())
+
+
+def agent_note(frm, to, message):
+    conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)", (frm, to, message, now()))
+
+
+def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
+    """The Master Agent sends the Lead Finder out: search the area, save new businesses, report back."""
+    text = text or ""
+    if lat is None and wants_more(text) and not LEAD_NOUNS.search(text) and not lead_finder.tags_for(text):
+        text = last_hunt()  # "find more" repeats the last search; already-saved businesses are skipped
+        text = re.sub(r"\b(?:in|near|around|by)\s+[^.?!;]*?(?=\s*(?:within\b|$|[.?!;]))", "", text)  # stay in the current area
+    elif lat is None:
+        with db_lock:
+            conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('last_hunt',?)", (text or "find leads",))
+            conn.commit()
+    m = re.search(r"\bwithin\s+(\d{1,3})\s*(?:mi|miles?)\b|\b(\d{1,3})\s*(?:mi|miles?)\b", text, re.I)
+    asked_radius = float(m.group(1) or m.group(2)) if m else None
+    nm = re.search(r"\b(\d{1,2})\s+(?:new\s+)?(?:leads|businesses)\b", text, re.I)
+    if nm:
+        want = max(1, min(50, int(nm.group(1))))
+    area_name = None
+    if lat is not None and lng is not None:
+        lat, lng = float(lat), float(lng)
+        with db_lock:
+            loc = active_location(conn)
+        area_name = "the spot you picked"
+        radius = float(radius or 3)
+    else:
+        place = place_in(text)
+        if place:
+            try:
+                plat, plng, pname = geo.geocode(place)
+            except geo.GeoError as e:
+                raise ApiError(400, str(e))
+            loc = set_active_location(pname, plat, plng, asked_radius or 10)
+        else:
+            with db_lock:
+                loc = active_location(conn)
+            if not loc:
+                raise ApiError(400, "Pick an area first with the 📍 button at the top (or say a place, like \"find leads in Boulder, CO\").")
+            if asked_radius:
+                with db_lock:
+                    conn.execute("UPDATE locations SET radius=? WHERE id=?", (asked_radius, loc["id"]))
+                    conn.commit()
+                loc["radius"] = asked_radius
+        lat, lng, radius, area_name = loc["lat"], loc["lng"], float(radius or loc["radius"]), loc["name"]
+
+    tags = lead_finder.tags_for(text)
+    what = (lead_finder.describe(tags) + " businesses") if tags else "local businesses"
+    with db_lock:
+        agent_note("master", "lead_finder", f"Find {what} without a website near {area_name}")
+        conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key='lead_finder'",
+                     (f"Searching {area_name} for {what}", now()))
+        conn.commit()
+        manual_until["lead_finder"] = datetime.now().timestamp() + MANUAL_HOLD_SECONDS
+        known = {r["osm_id"] for r in conn.execute("SELECT osm_id FROM leads WHERE osm_id IS NOT NULL")}
+    try:
+        found, searched = lead_finder.search(lat, lng, radius, tags, want, skip=known)
+    except lead_finder.FinderError as e:
+        with db_lock:
+            conn.execute("UPDATE agents SET status='standby', task=? WHERE key='lead_finder'", ("Search failed, waiting to retry", ))
+            agent_note("lead_finder", "master", "Map search failed: " + str(e))
+            conn.commit()
+        raise ApiError(503, str(e))
+
+    added = []
+    with db_lock:
+        for f in found:
+            dup = conn.execute("SELECT 1 FROM leads WHERE lower(business)=lower(?) AND lat IS NOT NULL AND dist_mi(lat,lng,?,?) < 0.3",
+                               (f["business"], f["lat"], f["lng"])).fetchone()
+            if dup:
+                continue
+            ts = now()
+            notes = "Why it's a good lead: " + "; ".join(f["why"]) + "."
+            if f["hours_raw"]:
+                notes += f"\nOpening hours (from the map): {f['hours_raw']}"
+            cur = conn.execute(
+                "INSERT INTO leads (business,category,city,phone,email,address,stage,has_website,source,notes,hours,lat,lng,osm_id,created_at,updated_at)"
+                " VALUES (?,?,?,?,?,?,'discovered',0,'OpenStreetMap (Lead Finder)',?,?,?,?,?,?,?)",
+                (f["business"], f["category"], f["city"] or area_name.split(",")[0], f["phone"], f["email"], f["address"],
+                 notes, lead_finder.hours_lines(f["hours_raw"]) or None, f["lat"], f["lng"], f["osm_id"], ts, ts))
+            conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                         (cur.lastrowid, "note", f"Lead Finder found this business near {area_name}. No website listed.", ts))
+            f["id"] = cur.lastrowid
+            added.append(f)
+        n = len(added)
+        agent_note("lead_finder", "master", f"Found {n} {what} with no website near {area_name}" if n else f"No new {what} without a website near {area_name}")
+        if n:
+            agent_note("lead_finder", "research", f"Please check details for {n} new leads near {area_name}")
+            agent_note("master", "design", f"{n} new businesses could use a website")
+        conn.execute("UPDATE agents SET status='standby', task=?, updated_at=? WHERE key='lead_finder'",
+                     (f"Found {n} new leads near {area_name}", now()))
+        conn.commit()
+
+    where_txt = f"within {searched:.0f} miles of **{area_name}**" if area_name != "the spot you picked" else "around **the spot you picked**"
+    capped = f" (I searched up to {lead_finder.MAX_SEARCH_MILES} miles, the most the free map search handles well.)" if radius > lead_finder.MAX_SEARCH_MILES else ""
+    if not added:
+        summary = (f"I sent the **Lead Finder** to look for {what} {where_txt}. It didn't find any new ones without a website.{capped}\n\n"
+                   "Try a bigger range, another place, or a type of business, like \"find plumbers in Boulder, CO within 15 miles\".")
+    else:
+        lines = []
+        for i, f in enumerate(added[:10], 1):
+            spot = ", ".join(x for x in [f["address"], f["city"]] if x) or "address not listed (see the pin)"
+            bits = [f"📍 {spot}", f"{f['distance']:.1f} mi away"]
+            if f["phone"]:
+                bits.append(f"📞 {f['phone']}")
+            if f["hours_raw"]:
+                bits.append(f"🕒 {f['hours_raw'][:60]}")
+            lines.append(f"{i}. **{f['business']}**, {f['category']}\n   " + " · ".join(bits) + "\n   Why: " + "; ".join(f["why"][:3]))
+        with_phone = sum(1 for f in added if f["phone"])
+        summary = (f"I sent the **Lead Finder** to look for {what} {where_txt}. It found **{len(added)} new {'business' if len(added) == 1 else 'businesses'} with no website**, "
+                   f"and {with_phone} of them {'has' if with_phone == 1 else 'have'} a phone number. They're pinned on the [Map](#map) now and saved in [Leads](#leads).{capped}\n\n"
+                   + "\n".join(lines)
+                   + (f"\n…and {len(added) - 10} more on the map." if len(added) > 10 else "")
+                   + "\n\nNext: click a pin on the [Map](#map) to see the details, then **Create demo website**. Or say \"find more\" for the next batch.")
+    return {"found": len(added), "lead_ids": [f["id"] for f in added], "area": area_name, "summary": summary,
+            "center": [lat, lng], "radius": searched}
+
+
 def reset_data(conn, mode):
     """mode 'empty' wipes everything to zero; 'demo' brings back the demo data.
     A backup copy of the database is saved first, just in case."""
@@ -764,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
-            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations")):
+            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations", "/api/find-leads")):
                 result = self.payments_api(method, path[5:])
                 if isinstance(result, tuple):
                     self.send_json(*result)
@@ -922,6 +1095,18 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         if parts[0] == "locations":
             return self.locations_api(method, parts)
+        if parts[0] == "find-leads" and method == "POST":
+            b = self.body()
+            text = (b.get("text") or "").strip()
+            out = hunt_leads(text, b.get("lat"), b.get("lng"), b.get("radius"))
+            with db_lock:  # keep the Master Agent's chat in the loop
+                ts = now()
+                conn.execute("INSERT INTO chat_messages (agent_key,role,text,created_at) VALUES (?,?,?,?)",
+                             ("master", "user", text or "Find new leads in my area", ts))
+                conn.execute("INSERT INTO chat_messages (agent_key,role,text,created_at) VALUES (?,?,?,?)",
+                             ("master", "assistant", out["summary"], ts))
+                conn.commit()
+            return out
         if parts[0] == "ai-status" and method == "GET":
             return {"claude_path": self.claude_path()}
         if parts[0] == "chat" and len(parts) == 2:
@@ -946,6 +1131,19 @@ class Handler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key=? AND status!='working'",
                                  ("Chatting with you", now(), key))
                     conn.commit()
+                if key in ("master", "lead_finder") and wants_leads(message):
+                    try:
+                        out = hunt_leads(message)
+                        reply = out["summary"]
+                    except ApiError as e:
+                        out, reply = {"found": 0}, f"I couldn't run the search: {e.message}"
+                    with db_lock:
+                        cur = conn.execute("INSERT INTO chat_messages (agent_key,role,text,created_at) VALUES (?,?,?,?)",
+                                           (key, "assistant", reply, now()))
+                        conn.commit()
+                        msg = dict(conn.execute("SELECT * FROM chat_messages WHERE id=?", (cur.lastrowid,)).fetchone())
+                    msg["leads_found"] = out.get("found", 0)
+                    return msg
                 prompt = agent_ai.build_prompt(dict(agent), self.snapshot(key), history, message)
                 try:
                     reply = agent_ai.ask(self.claude_path(), prompt, str(DATA_DIR / "agent-chat"))

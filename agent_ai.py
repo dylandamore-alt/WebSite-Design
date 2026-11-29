@@ -75,7 +75,10 @@ def build_prompt(agent, snapshot, history, message):
         "You are chatting with Dylan inside the Agency Command Center dashboard. "
         "Answer in plain, friendly language, short paragraphs or short lists, no jargon. "
         "Keep answers under 200 words unless he asks for more. You can't click anything or change data yourself; "
-        "if something should be done, say exactly which button or tab Dylan should use.",
+        "if something should be done, say exactly which button or tab Dylan should use. "
+        "Never say you found, added, sent or changed anything unless the data below shows it; never make up businesses, numbers or results. "
+        "Finding new leads happens automatically when Dylan types something like \"find leads\", \"find plumbers in Boulder, CO\" "
+        "or \"find more\" to the Master Agent or Lead Finder, so if he wants leads, tell him to type that.",
         "",
         "Here is the current state of the agency (live data from the dashboard):",
         json.dumps(snapshot, indent=1, default=str),
