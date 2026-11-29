@@ -1,9 +1,12 @@
 """
-Lead Finder: searches a map area for real local businesses that have no website.
+Lead Finder: searches a map area for real local businesses that need a website:
+no website at all, only a Facebook/Instagram page, or an old, broken website.
 
   * The data comes from OpenStreetMap through its free Overpass service.
     No account, no API key and no cost.
   * Chains (anything tagged with a brand) are skipped: they already have websites.
+  * Business websites are opened directly (free) to see if they're out of date,
+    and any email written on them is collected.
   * Each result comes back with its name, type, address, phone, opening hours,
     map position and a short list of reasons it's a good lead.
 """
@@ -15,6 +18,7 @@ import urllib.parse
 import urllib.request
 
 import geo
+import site_check
 
 # Free public map search servers; if one is busy the next is tried.
 OVERPASS = ([os.environ["OVERPASS_URL"]] if os.environ.get("OVERPASS_URL") else
@@ -105,20 +109,21 @@ def describe(tags):
     return ", ".join(names[:-1]) + (" and " if len(names) > 1 else "") + names[-1]
 
 
+SITE_KEYS = ("website", "contact:website", "url")
+
+
 def _query(lat, lng, meters, tags, limit):
+    """Independent businesses (no brand) that have a name. Both kinds come back:
+    ones with no website at all, and ones whose website we then check (Facebook-only or outdated)."""
     no_site = '[!"website"][!"contact:website"][!"url"][!"brand"][!"brand:wikidata"]["name"]'
+    has_site = '[~"^(website|contact:website|url)$"~"."][!"brand"][!"brand:wikidata"]["name"]'
     around = f"(around:{int(meters)},{lat:.6f},{lng:.6f})"
     if tags:
-        parts = [f'nwr{around}["{k}"="{v}"]{no_site};' for k, v in tags]
+        kinds = [f'["{k}"="{v}"]' for k, v in tags]
     else:
-        parts = [
-            f'nwr{around}["shop"]{no_site};',
-            f'nwr{around}["craft"]{no_site};',
-            f'nwr{around}["amenity"~"^({AMENITIES})$"]{no_site};',
-            f'nwr{around}["office"~"^({OFFICES})$"]{no_site};',
-            f'nwr{around}["leisure"~"^(fitness_centre|dance)$"]{no_site};',
-            f'nwr{around}["healthcare"~"^(physiotherapist|chiropractor)$"]{no_site};',
-        ]
+        kinds = ['["shop"]', '["craft"]', f'["amenity"~"^({AMENITIES})$"]', f'["office"~"^({OFFICES})$"]',
+                 '["leisure"~"^(fitness_centre|dance)$"]', '["healthcare"~"^(physiotherapist|chiropractor)$"]']
+    parts = [f"nwr{around}{k}{f};" for k in kinds for f in (no_site, has_site)]
     return f"[out:json][timeout:60];({''.join(parts)});out center tags {limit};"
 
 
@@ -158,15 +163,28 @@ def _lead(el, center):
     phone = t.get("phone") or t.get("contact:phone") or ""
     email = t.get("email") or t.get("contact:email") or ""
     hours = t.get("opening_hours") or ""
-    why = ["No website listed anywhere on the map"]
+    website = next((t[k] for k in SITE_KEYS if t.get(k)), "")
+    social = t.get("facebook") or t.get("contact:facebook") or t.get("contact:instagram") or t.get("instagram") or ""
+    if website and site_check.is_social(website):
+        kind = "social_only"
+        why = ["Only has a social media page, no real website"]
+    elif website:
+        kind = "outdated_site"  # confirmed (or dropped) later by site_check
+        why = []
+    elif social:
+        kind = "social_only"
+        why = ["Only on social media, no website"]
+    else:
+        kind = "no_website"
+        why = ["No website listed anywhere on the map"]
     if phone:
         why.append("has a phone number you can call")
     if street:
         why.append("has a real street address")
     if hours:
         why.append("open regular hours, so it's active")
-    if t.get("facebook") or t.get("contact:facebook") or t.get("contact:instagram"):
-        why.append("only on social media")
+    if email:
+        why.insert(0, "has an email address")
     why.append("independent, not a chain")
     return {
         "osm_id": f"{el['type']}/{el['id']}",
@@ -176,6 +194,10 @@ def _lead(el, center):
         "city": city,
         "phone": phone,
         "email": email,
+        "email_source": "OpenStreetMap listing" if email else "",
+        "kind": kind,
+        "website": website or social,
+        "site_problems": [],
         "hours_raw": hours,
         "lat": lat, "lng": lng,
         "distance": geo.miles_between(center[0], center[1], lat, lng),
@@ -184,24 +206,54 @@ def _lead(el, center):
     }
 
 
+KIND_LABEL = {"no_website": "No website", "social_only": "Facebook only", "outdated_site": "Outdated site"}
+MAX_SITE_CHECKS = 40  # websites opened per search (free, but each takes a few seconds)
+_site_cache = {}      # website -> check result, so "find more" doesn't open the same sites again
+
+
+def _check_sites(cands):
+    todo = [c["website"] for c in cands if c["website"] not in _site_cache]
+    if todo:
+        _site_cache.update(site_check.check_many(todo))
+    keep = []
+    for c in cands:
+        r = _site_cache.get(c["website"]) or {}
+        if not r.get("outdated"):
+            continue  # their website is fine: not a lead
+        c["site_problems"] = r.get("problems", [])
+        c["why"] = ["Their website is out of date: " + ", ".join(c["site_problems"][:3])] + c["why"]
+        if r.get("emails") and not c["email"]:
+            c["email"] = r["emails"][0]
+            c["email_source"] = r.get("email_page") or c["website"]
+            c["why"].insert(1, "email found on their website")
+        keep.append(c)
+    return keep
+
+
 def search(lat, lng, radius_miles, tags=None, want=20, skip=()):
-    """Find up to `want` businesses without a website, nearest first.
-    Starts close by and widens the circle until it has enough (up to the chosen range)."""
+    """Find up to `want` independent businesses that need a website, nearest first:
+    no website at all, only a Facebook/Instagram page, or a website that's broken or years out of date.
+    Leads with an email come first. Starts close by and widens the circle (up to the chosen range)."""
     radius_miles = max(0.5, min(float(radius_miles or 10), MAX_SEARCH_MILES))
     skip = set(skip)
     steps = [r for r in (2, 5, 10, radius_miles) if r < radius_miles] + [radius_miles]
-    seen, out = set(), []
+    seen, ready, sites = set(), [], []
     for r in steps:
-        for el in _call(_query(lat, lng, r * geo.MI_TO_M, tags, 400)):
+        for el in _call(_query(lat, lng, r * geo.MI_TO_M, tags, 600)):
             lead = _lead(el, (lat, lng))
             if not lead or lead["osm_id"] in seen or lead["osm_id"] in skip:
                 continue
             seen.add(lead["osm_id"])
-            out.append(lead)
-        if len(out) >= want:
+            (sites if lead["kind"] == "outdated_site" else ready).append(lead)
+        if len(ready) >= want and len(sites) >= want:
             break
+    sites.sort(key=lambda x: x["distance"] or 0)
+    out = ready + _check_sites(sites[:MAX_SITE_CHECKS])
     out.sort(key=lambda x: x["distance"] or 0)
-    return out[:want], radius_miles
+    out.sort(key=lambda x: not x["email"])  # emails first, then nearest
+    out = out[:want]
+    out.sort(key=lambda x: x["distance"] or 0)
+    return out, radius_miles
 
 
 OSM_DAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]

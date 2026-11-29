@@ -512,3 +512,13 @@ code { background: var(--bg-2); padding: 1px 6px; border-radius: 6px; font-size:
 .em.wait { color: var(--info); }
 .em.no { color: var(--faint); }
 .leg.email.on, .chip.email.active { background: var(--good-bg); color: #166534; border-color: #86efac; }
+
+/* What kind of prospect a lead is */
+.kind { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; line-height: 1.5; white-space: nowrap; vertical-align: middle; }
+.kind.k-none { background: #e0ecff; color: #1d4ed8; }
+.kind.k-social { background: #fde7f3; color: #be185d; }
+.kind.k-old { background: #fff1d6; color: #b45309; }
+.kind.k-good { background: #eef0f3; color: #64748b; }
+.nm-tags { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.biz-warn.old { background: #fff7e6; color: #b45309; }
+.biz-warn.social { background: #fdf2f8; color: #be185d; }

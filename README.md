@@ -35,7 +35,7 @@ The **Live** button in the top right turns the agent activity simulation on or o
 
 ### Finding real leads
 
-Tell the **Master Agent** (or the Lead Finder) something like *"find leads"*, *"find plumbers in Boulder, CO within 15 miles"* or *"find more"*. The Lead Finder searches OpenStreetMap (free, no account) for local businesses in your area that have **no website listed**, skips chains, and saves each one as a lead with its address, phone, opening hours and why it's a good lead. They appear as pins on the Map, and the Master Agent replies with a list of where they are. The **Find new leads** button on Overview and **🔎 Find leads in this area** on the Map do the same thing. Finding leads doesn't use your Claude Pro limits.
+Tell the **Master Agent** (or the Lead Finder) something like *"find leads"*, *"find plumbers in Boulder, CO within 15 miles"* or *"find more"*. The Lead Finder searches OpenStreetMap (free, no account) for local businesses in your area that need a website: ones with **no website**, ones with **only a Facebook or Instagram page**, and ones whose website is **out of date** (broken, not secure, not mobile-friendly, years old, parked or "coming soon"). It opens those websites itself, for free, and saves any email written on them or their contact page. It skips chains and businesses whose website is already fine, and saves each one as a lead with its address, phone, opening hours and why it's a good lead. They appear as pins on the Map, and the Master Agent replies with a list of where they are. The **Find new leads** button on Overview and **🔎 Find leads in this area** on the Map do the same thing. Finding leads doesn't use your Claude Pro limits.
 
 Right after that, the **Research Agent** looks each new business up on the web, one at a time, through Claude Code on your Mac. It checks the owner, phone, email, address, hours, services, reviews and social pages, and warns you if the business already has a website. Everything it finds goes into the lead's **Business info**, and your agents can read all of it when you chat with them (ask about a business by name). **Emails come first:** the Research Agent's main job is finding a real email for each business, from places like Facebook, Instagram, Yelp, the BBB, booking pages and local directories. It saves only an email it actually saw online, along with the page it came from; it never guesses one. On the Map, a filled dot means the business has an email and a hollow ring means it doesn't yet. **✉️ With email only** (on by default) on the Map and Leads hides businesses without one. **✉️ Find emails** looks again for any that are missing. Say *"find 10 leads with emails"* and it keeps finding and researching businesses until 10 of them have an email (or nothing new is left nearby).
 
@@ -88,7 +88,8 @@ If chat says Claude Code isn't signed in, open Terminal, type `claude`, and sign
   - `static/neural.js`: the animated agent network.
   - `static/vendor/leaflet/`: the map library ([Leaflet](https://leafletjs.com), BSD-2 license). Map tiles come from OpenStreetMap.
 - `geo.py`: finds places on the map and measures distances.
-- `lead_finder.py`: searches OpenStreetMap for businesses without a website.
+- `lead_finder.py`: searches OpenStreetMap for businesses that need a website.
+- `site_check.py`: opens a business's own website (free) to see if it's out of date, and reads any email on it.
 - `agent_ai.py`: agent chat and the Research Agent's web lookups, both through Claude Code.
 - Agents: Master Agent (COO), Lead Finder, Research, Design, Development, Quality Control, Sales, Account Manager and Finance. Right now their activity is simulated; the next step is connecting them to real Claude Code work.
 
