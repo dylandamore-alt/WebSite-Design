@@ -522,3 +522,9 @@ code { background: var(--bg-2); padding: 1px 6px; border-radius: 6px; font-size:
 .nm-tags { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .biz-warn.old { background: #fff7e6; color: #b45309; }
 .biz-warn.social { background: #fdf2f8; color: #be185d; }
+
+/* Design Agent status on website cards */
+.design-st { font-size: 12px; font-weight: 600; color: var(--muted); margin: 2px 0 8px; }
+.design-st.done { color: #7c3aed; }
+.design-st.running, .design-st.queued { color: #2563eb; }
+.design-st.failed, .design-st.paused { color: #b45309; }

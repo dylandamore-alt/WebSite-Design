@@ -559,6 +559,8 @@
   // ======================================================================
   // WEBSITES
   // ======================================================================
+  const DESIGN_LABEL = { queued: "⏳ Waiting for the Design Agent", running: "✨ Design Agent is tailoring it…", done: "✨ Tailored to this business",
+    failed: "⚠️ Tailoring didn't work last time", paused: "⏸ Tailoring paused (Claude Pro limit)" };
   async function renderWebsites(view) {
     const sites = await api("GET", "websites");
     view.innerHTML = `
@@ -576,10 +578,12 @@
             <div class="site-body">
               <div class="row"><div><div style="font-weight:600">${esc(s.name)}</div><div class="muted" style="font-size:12px">${esc(s.category || "")} · ${esc(s.city || "")}</div></div>${badge(s.status, SITE_STATUS[s.status] || s.status)}</div>
               <div class="row muted" style="font-size:12px"><span><span class="swatch" style="background:${esc(s.color)}"></span> ${esc(s.template)} template</span><span>${s.qa_score ? "QA score " + s.qa_score : "Not tested yet"}</span></div>
+              <div class="design-st ${esc(s.design_status || "")}">${esc(DESIGN_LABEL[s.design_status] || (s.content ? DESIGN_LABEL.done : "Standard template"))}</div>
               <div class="toolbar">
                 <a class="btn small" href="/preview/${s.id}" target="_blank">Preview ↗</a>
                 ${editBtn("data-edit-site", s.id)}
                 ${s.status === "draft" || s.status === "in_review" ? `<button class="btn small" data-qa="${s.id}">Run QA</button>` : ""}
+                ${s.lead_id && !["queued", "running"].includes(s.design_status) ? `<button class="btn small" data-tailor="${s.id}">✨ ${s.content ? "Tailor again" : "Tailor to this business"}</button>` : ""}
                 <span style="margin-left:auto">${delBtn("data-del-site", s.id)}</span>
               </div>
             </div>
@@ -587,6 +591,10 @@
       </div>`;
 
     const COLORS = ["#6366f1", "#0ea5e9", "#14b8a6", "#ec4899", "#f97316", "#22c55e", "#8b5cf6", "#ef4444"];
+    $$("[data-tailor]", view).forEach((b) => b.addEventListener("click", async () => {
+      await api("POST", "design", { ids: [+b.dataset.tailor] });
+      toast("The Design Agent is tailoring it. This uses your Claude Pro limits and takes a minute or two."); route();
+    }));
     $$("[data-edit-site]", view).forEach((b) => b.addEventListener("click", () => {
       const s = sites.find((x) => x.id === +b.dataset.editSite);
       formModal({
@@ -1255,9 +1263,19 @@
   // SETTINGS (Stripe key, start fresh)
   // ======================================================================
   async function openSettings(focus) {
-    const st = await stripeStatus();
+    const [st, prices] = await Promise.all([stripeStatus(), api("GET", "settings").then((r) => r.prices).catch(() => null)]);
     const card = openModal(`
       <div style="display:flex;justify-content:space-between;align-items:center"><h2>Settings</h2><button class="btn ghost" data-close aria-label="Close">✕</button></div>
+
+      <section class="set-block" id="setPrices">
+        <h3>💵 Your prices</h3>
+        <p class="muted">Used in every email, on the "Claim this website" button of each demo, and in follow-ups.</p>
+        <form id="priceForm" class="toolbar" style="margin-top:10px">
+          <label class="muted" style="font-size:13px">Setup fee $ <input class="input" name="setup" type="number" min="0" step="1" value="${esc(prices?.setup ?? 499)}" style="width:110px"></label>
+          <label class="muted" style="font-size:13px">Monthly plan $ <input class="input" name="monthly" type="number" min="0" step="1" value="${esc(prices?.monthly ?? 49)}" style="width:100px"></label>
+          <button class="btn primary">Save prices</button>
+        </form>
+      </section>
 
       <section class="set-block" id="setStripe">
         <h3>💳 Stripe payments</h3>
@@ -1286,6 +1304,11 @@
           <button class="btn" id="resetDemo">Bring back the demo data</button></div>
       </section>`);
 
+    $("#priceForm", card).addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try { await api("PUT", "settings", { prices: { setup: +e.target.setup.value, monthly: +e.target.monthly.value } }); toast("Prices saved. New emails and demos use them."); }
+      catch (err) { toast(err.message); }
+    });
     $("#keyForm", card).addEventListener("submit", async (e) => {
       e.preventDefault();
       const btn = $("button", e.target); btn.disabled = true; btn.textContent = "Checking…";

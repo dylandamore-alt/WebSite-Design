@@ -204,3 +204,91 @@ def research(claude_path, lead, workdir, timeout=300):
     except json.JSONDecodeError:
         raise AIError("The Research Agent's answer couldn't be read.")
     return found if isinstance(found, dict) else {}
+
+
+DESIGN_PROMPT = """You are the Design Agent for WebTheory, a small web-design agency. Write the content for a
+one-page demo website made especially for this local business, so the owner sees their own business in it.
+
+Business: {business}
+Type: {category}
+Town: {city}
+Address: {address}
+Phone: {phone}
+Their current website or page: {website}
+Other pages about them: {links}
+What we already know: {known}
+
+First, open their current website or page and the other pages above (and search the web for
+"{business}" {city} if useful) to learn what they actually sell or do, their real menu items,
+treatments or services, prices if shown, their style, their story and real customer reviews.
+
+Then write content that fits THIS business and its trade: a dentist gets treatments and new-patient
+info, a restaurant gets real dishes, a market gets its specialties, a tailor gets alterations, etc.
+Use their own facts and words. Never invent facts like awards, years in business, prices or reviews.
+If you don't know something, keep it general but still specific to the trade and town.
+
+Answer with ONLY one JSON object, no other text:
+{{"headline": str (hero heading, max 8 words, about what they offer, may differ from the name),
+ "tagline": str (one sentence under the heading),
+ "about": str (3-4 sentences in their voice, "we"),
+ "offer_title": str (section name that suits them, like "Our Menu", "Treatments", "Services", "What We Sell"),
+ "services": [{{"name": str, "description": str, "price": str|null}}] (4-8 real items when known),
+ "highlights": [{{"icon": emoji, "title": str, "text": str}}] (3 reasons to choose them, factual),
+ "cta": str (main button text, like "Book an appointment", "Order for pickup", "Get a free quote"),
+ "faq": [{{"q": str, "a": str}}] (3 questions customers of this trade ask; answers must not invent facts),
+ "reviews": [{{"text": str, "author": str}}] (ONLY real reviews you saw, short quotes, else []),
+ "icon": emoji (fits the trade),
+ "gallery": [6 emojis that fit what they sell],
+ "color": "#rrggbb" (their brand color if you saw one, else a color that suits the trade),
+ "style": "classic"|"bold"|"minimal" (classic = warm and friendly, bold = dark and striking, minimal = clean and calm),
+ "sources": [str] (URLs you used)}}
+"""
+
+
+def design_site(claude_path, lead, details, workdir, timeout=300):
+    """Have Claude Code write tailored website content for one business. Returns a dict."""
+    if not claude_path:
+        raise AIError("Claude Code isn't installed on this Mac yet, so the Design Agent can't write the website.")
+    Path(workdir).mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)  # always the Pro sign-in
+    w = details.get("web_research") or {}
+    links = [w.get(k) for k in ("facebook", "instagram", "yelp", "google_maps") if w.get(k)]
+    known = {k: lead.get(k) for k in ("description", "services", "hours", "contact_name", "rating") if lead.get(k)}
+    for k in ("review_summary", "year_founded", "owner", "sales_notes"):
+        if w.get(k):
+            known[k] = w[k]
+    if details.get("site_problems"):
+        known["problems_with_current_site"] = details["site_problems"]
+    vals = {"business": lead.get("business"), "category": lead.get("category"), "city": lead.get("city"),
+            "address": lead.get("address"), "phone": lead.get("phone"),
+            "website": details.get("website") or w.get("website") or "none",
+            "links": ", ".join(links) or "none", "known": json.dumps(known)[:2500] if known else "nothing yet"}
+    prompt = DESIGN_PROMPT.format(**{k: (v if v not in (None, "") else "unknown") for k, v in vals.items()})
+    cmd = [claude_path, "-p", "--output-format", "json", "--no-session-persistence",
+           "--allowedTools", "WebSearch,WebFetch", "--disallowedTools", "Bash,Edit,Write,NotebookEdit"]
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=workdir, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AIError("The Design Agent took too long.")
+    out = (r.stdout or "").strip()
+    try:
+        data = json.loads(out.splitlines()[-1]) if out else {}
+    except json.JSONDecodeError:
+        data = {"result": out}
+    text = (data.get("result") or "").strip()
+    if data.get("is_error") or r.returncode != 0 or not text:
+        low = (text or r.stderr or out).lower()
+        if "login" in low or "auth" in low:
+            raise AIError("Claude Code on this Mac isn't signed in.")
+        if "limit" in low or "usage" in low:
+            raise AIError("USAGE_LIMIT")
+        raise AIError("Design failed: " + (text or r.stderr or out)[:200])
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise AIError("The Design Agent didn't return any website content.")
+    try:
+        found = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        raise AIError("The Design Agent's answer couldn't be read.")
+    return found if isinstance(found, dict) else {}
