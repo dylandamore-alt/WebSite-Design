@@ -21,6 +21,7 @@ This file uses only Python's built-in libraries, so there is nothing to install.
 """
 
 import json
+import queue
 import random
 import re
 import shutil
@@ -216,7 +217,7 @@ CREATE TABLE IF NOT EXISTS stripe_payments (
 # Columns added after the first version. Older databases get them automatically.
 NEW_COLUMNS = {
     "agents": [("instructions", "TEXT")],
-    "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT"), ("lat", "REAL"), ("lng", "REAL"), ("osm_id", "TEXT")],
+    "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT"), ("lat", "REAL"), ("lng", "REAL"), ("osm_id", "TEXT"), ("details", "TEXT"), ("research_status", "TEXT")],
 }
 
 
@@ -498,6 +499,7 @@ def init_db(reset=False):
     if fresh:
         seed(conn)
     place_demo_leads(conn)
+    conn.execute("UPDATE leads SET research_status='queued' WHERE research_status='running'")
     conn.commit()
     if fresh:
         print("Created a new database with demo data:", DB_PATH)
@@ -574,6 +576,11 @@ def last_hunt():
 
 def wants_more(text):
     return bool(MORE_WORDS.search(text or "")) and last_hunt() is not None
+
+
+# Demo leads are made up, so the Research Agent skips them (no point spending Pro usage on them).
+NOT_DEMO = " AND NOT (l.osm_id IS NULL AND l.source IN (%s))" % ",".join("'%s'" % x for x in SOURCES)
+RESEARCH_WORDS = re.compile(r"\b(research|look\s+(?:them|it|this|these|those)\s+up|(?:more\s+)?(?:info|information|details)\s+(?:on|about|for)\s+(?:the|my|these|those|them|all|each))\b", re.I)
 
 
 def wants_leads(text):
@@ -685,10 +692,11 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
             if f["hours_raw"]:
                 notes += f"\nOpening hours (from the map): {f['hours_raw']}"
             cur = conn.execute(
-                "INSERT INTO leads (business,category,city,phone,email,address,stage,has_website,source,notes,hours,lat,lng,osm_id,created_at,updated_at)"
-                " VALUES (?,?,?,?,?,?,'discovered',0,'OpenStreetMap (Lead Finder)',?,?,?,?,?,?,?)",
+                "INSERT INTO leads (business,category,city,phone,email,address,stage,has_website,source,notes,hours,lat,lng,osm_id,details,research_status,created_at,updated_at)"
+                " VALUES (?,?,?,?,?,?,'discovered',0,'OpenStreetMap (Lead Finder)',?,?,?,?,?,?,'queued',?,?)",
                 (f["business"], f["category"], f["city"] or area_name.split(",")[0], f["phone"], f["email"], f["address"],
-                 notes, lead_finder.hours_lines(f["hours_raw"]) or None, f["lat"], f["lng"], f["osm_id"], ts, ts))
+                 notes, lead_finder.hours_lines(f["hours_raw"]) or None, f["lat"], f["lng"], f["osm_id"],
+                 json.dumps({"map_listing": f["map_info"], "why": f["why"]}), ts, ts))
             conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
                          (cur.lastrowid, "note", f"Lead Finder found this business near {area_name}. No website listed.", ts))
             f["id"] = cur.lastrowid
@@ -722,9 +730,189 @@ def hunt_leads(text="", lat=None, lng=None, radius=None, want=20):
                    f"and {with_phone} of them {'has' if with_phone == 1 else 'have'} a phone number. They're pinned on the [Map](#map) now and saved in [Leads](#leads).{capped}\n\n"
                    + "\n".join(lines)
                    + (f"\n…and {len(added) - 10} more on the map." if len(added) > 10 else "")
-                   + "\n\nNext: click a pin on the [Map](#map) to see the details, then **Create demo website**. Or say \"find more\" for the next batch.")
+                   + "\n\nThe **Research Agent** is now looking each one up on the web (owner, phone, email, hours, reviews, social pages) and adds what it finds to the lead. "
+                   "Click a pin on the [Map](#map) to see the details. Or say \"find more\" for the next batch.")
+    if added:
+        queue_research([f["id"] for f in added])
     return {"found": len(added), "lead_ids": [f["id"] for f in added], "area": area_name, "summary": summary,
             "center": [lat, lng], "radius": searched}
+
+
+
+# ---------------------------------------------------------------------------
+# Research Agent: looks each business up on the web (through Claude Code on this Mac)
+# and fills in the lead. One business at a time, in the background.
+# ---------------------------------------------------------------------------
+research_q = queue.Queue()
+research_state = {"current": None, "thread": None, "last_error": None}
+RESEARCH_DIR = DATA_DIR / "agent-research"
+
+
+def find_claude_path():
+    with db_lock:
+        r = conn.execute("SELECT value FROM settings WHERE key='claude_path'").fetchone()
+    return agent_ai.find_claude(r["value"] if r else None)
+
+
+def queue_research(ids):
+    ids = [int(i) for i in ids]
+    with db_lock:
+        for i in ids:
+            conn.execute("UPDATE leads SET research_status='queued' WHERE id=? AND coalesce(research_status,'')!='running'", (i,))
+        conn.commit()
+    for i in ids:
+        research_q.put(i)
+    t = research_state["thread"]
+    if not t or not t.is_alive():
+        research_state["thread"] = threading.Thread(target=research_worker, daemon=True)
+        research_state["thread"].start()
+
+
+def research_worker():
+    while True:
+        try:
+            lead_id = research_q.get(timeout=5)
+        except queue.Empty:
+            research_state["current"] = None
+            return
+        with db_lock:
+            row = conn.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
+            if not row or row["research_status"] not in ("queued", None, ""):
+                continue
+            conn.execute("UPDATE leads SET research_status='running' WHERE id=?", (lead_id,))
+            conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key='research'",
+                         (f"Researching {row['business']}", now()))
+            conn.commit()
+            manual_until["research"] = datetime.now().timestamp() + MANUAL_HOLD_SECONDS
+        research_state["current"] = lead_id
+        try:
+            research_one(dict(row))
+        except agent_ai.AIError as e:
+            msg = str(e)
+            with db_lock:
+                if msg == "USAGE_LIMIT":  # stop for now; everything waiting stays "paused" until you ask again
+                    conn.execute("UPDATE leads SET research_status='paused' WHERE research_status IN ('queued','running')")
+                    agent_note("research", "master", "Paused research: Claude Pro usage limit reached. It resets in a few hours.")
+                    research_state["last_error"] = "Your Claude Pro usage limit was reached. Research is paused until it resets."
+                    while not research_q.empty():
+                        research_q.get_nowait()
+                else:
+                    conn.execute("UPDATE leads SET research_status='failed' WHERE id=?", (lead_id,))
+                    research_state["last_error"] = msg
+                conn.commit()
+        except Exception as e:  # never let one bad lead stop the queue
+            with db_lock:
+                conn.execute("UPDATE leads SET research_status='failed' WHERE id=?", (lead_id,))
+                conn.commit()
+            research_state["last_error"] = str(e)[:200]
+        finally:
+            research_state["current"] = None
+            with db_lock:
+                left = conn.execute("SELECT COUNT(*) FROM leads WHERE research_status IN ('queued','running')").fetchone()[0]
+                if not left:
+                    conn.execute("UPDATE agents SET status='standby', task=?, updated_at=? WHERE key='research'",
+                                 ("All new leads researched", now()))
+                conn.commit()
+
+
+def research_one(lead):
+    details = json.loads(lead.get("details") or "{}")
+    updates = {}
+    # 1) Free: a street address from the map pin when the listing has none.
+    if not lead.get("address") and lead.get("lat") is not None:
+        hit = geo.reverse(lead["lat"], lead["lng"])
+        if hit:
+            street, city, postcode = hit
+            if street:
+                updates["address"] = street
+            if city and not lead.get("city"):
+                updates["city"] = city
+            details["postcode"] = postcode or details.get("postcode")
+    # 2) Web research through Claude Code (counts toward your Pro limits).
+    claude = find_claude_path()
+    found = {}
+    if claude:
+        found = agent_ai.research(claude, {**lead, **updates}, str(RESEARCH_DIR))
+    else:
+        research_state["last_error"] = "Claude Code isn't installed, so only the map address could be filled in."
+    clean = lambda v: v.strip() if isinstance(v, str) and v.strip() and v.strip().lower() not in ("null", "none", "unknown", "n/a") else None
+    fill = {"phone": "phone", "email": "email", "address": "address", "city": "city", "contact_name": "contact_name",
+            "description": "description", "hours": "hours"}
+    for src, col in fill.items():
+        v = clean(found.get(src))
+        if v and not (updates.get(col) or lead.get(col)):
+            updates[col] = v
+    if not lead.get("contact_name") and not updates.get("contact_name") and clean(found.get("owner")):
+        updates["contact_name"] = clean(found["owner"])
+    if isinstance(found.get("services"), list) and not lead.get("services"):
+        svc = [s.strip() for s in found["services"] if isinstance(s, str) and s.strip()]
+        if svc:
+            updates["services"] = "\n".join(svc[:8])
+    try:
+        if found.get("rating") is not None and not lead.get("rating"):
+            updates["rating"] = round(float(found["rating"]), 1)
+    except (TypeError, ValueError):
+        pass
+    site = clean(found.get("website"))
+    if site:
+        updates["has_website"] = 1
+    web = {k: found.get(k) for k in ("website", "owner", "postcode", "review_count", "review_summary", "facebook",
+                                     "instagram", "yelp", "google_maps", "year_founded", "employees", "sales_notes",
+                                     "sources", "confidence") if found.get(k) not in (None, "", [])}
+    details["web_research"] = web
+    details["researched_at"] = now()
+    ts = now()
+    with db_lock:
+        cols = list(updates)
+        conn.execute(f"UPDATE leads SET {''.join(c + '=?, ' for c in cols)}details=?, research_status='done', updated_at=? WHERE id=?",
+                     [updates[c] for c in cols] + [json.dumps(details), ts, lead["id"]])
+        got = [n for n, k in (("phone", "phone"), ("email", "email"), ("address", "address"), ("owner/contact", "contact_name"),
+                              ("hours", "hours"), ("description", "description"), ("services", "services"), ("rating", "rating")) if k in updates]
+        extra = [n for n in ("facebook", "instagram", "yelp", "review_summary") if web.get(n)]
+        text = "Research Agent looked this business up. " + (
+            f"Added: {', '.join(got + [x.replace('_', ' ') for x in extra])}." if got or extra else "Nothing new found online.")
+        if site:
+            text += f" ⚠️ It already seems to have a website: {site}"
+        conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)", (lead["id"], "note", text, ts))
+        agent_note("research", "master", f"Researched {lead['business']}" + (" (already has a website)" if site else ""))
+        conn.commit()
+
+
+def research_status():
+    with db_lock:
+        counts = {r["s"]: r["n"] for r in conn.execute(
+            "SELECT coalesce(research_status,'') s, COUNT(*) n FROM leads GROUP BY 1")}
+        cur = research_state["current"]
+        name = conn.execute("SELECT business FROM leads WHERE id=?", (cur,)).fetchone() if cur else None
+    return {"queued": counts.get("queued", 0), "running": counts.get("running", 0), "done": counts.get("done", 0),
+            "failed": counts.get("failed", 0), "paused": counts.get("paused", 0),
+            "current": name["business"] if name else None, "last_error": research_state["last_error"]}
+
+
+
+def lead_brief(r):
+    d = json.loads(r["details"] or "{}")
+    w = d.get("web_research") or {}
+    out = {"business": r["business"], "type": r["category"], "address": ", ".join(x for x in [r["address"], r["city"]] if x),
+           "phone": r["phone"], "email": r["email"], "contact": r["contact_name"], "stage": r["stage"],
+           "has_website": bool(r["has_website"]), "website": w.get("website"), "rating": r["rating"],
+           "researched": r["research_status"] == "done"}
+    return {k: v for k, v in out.items() if v not in (None, "", False) or k == "has_website"}
+
+
+def lead_full(r):
+    r = dict(r)
+    d = json.loads(r.pop("details", None) or "{}")
+    keep = {k: v for k, v in r.items() if v not in (None, "") and k not in ("osm_id", "lat", "lng")}
+    keep["map_listing"] = d.get("map_listing")
+    keep["web_research"] = d.get("web_research")
+    keep["why_good_lead"] = d.get("why")
+    return keep
+
+
+def research_status_unlocked():
+    counts = {r["s"]: r["n"] for r in conn.execute("SELECT coalesce(research_status,'') s, COUNT(*) n FROM leads GROUP BY 1")}
+    return {"researched": counts.get("done", 0), "waiting": counts.get("queued", 0) + counts.get("running", 0)}
 
 
 def reset_data(conn, mode):
@@ -937,7 +1125,7 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
-            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations", "/api/find-leads")):
+            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations", "/api/find-leads", "/api/research")):
                 result = self.payments_api(method, path[5:])
                 if isinstance(result, tuple):
                     self.send_json(*result)
@@ -1064,7 +1252,7 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
         raise ApiError(404, "Not found")
 
-    def snapshot(self, key):
+    def snapshot(self, key, message=""):
         """A compact picture of the business that the agent can read before answering."""
         with db_lock:
             s = summary(conn)
@@ -1080,10 +1268,18 @@ class Handler(BaseHTTPRequestHandler):
                 "your_tasks": [dict(title=r["title"], status=r["status"]) for r in conn.execute(
                     "SELECT title,status FROM agent_tasks WHERE agent_key=? ORDER BY id DESC LIMIT 15", (key,))],
                 "recent_activity": [e["message"] for e in s["events"][:8]],
-                "recent_leads": [dict(business=r["business"], type=r["category"], city=r["city"], stage=r["stage"])
-                                 for r in conn.execute("SELECT business,category,city,stage FROM leads ORDER BY updated_at DESC LIMIT 15")],
+                "leads_in_your_area": [lead_brief(r) for r in conn.execute(
+                    "SELECT l.* FROM leads l WHERE 1=1" + area_filter(conn, "l")[0] + " ORDER BY l.updated_at DESC LIMIT 40",
+                    area_filter(conn, "l")[1])],
+                "research": research_status_unlocked(),
                 "pending_email_drafts": [r["subject"] for r in conn.execute("SELECT subject FROM drafts WHERE status='pending' LIMIT 5")],
             }
+            # Full records for any business Dylan names in his message.
+            words = (message or "").lower()
+            named = [dict(r) for r in conn.execute("SELECT * FROM leads ORDER BY updated_at DESC LIMIT 2000")
+                     if len(r["business"]) > 3 and r["business"].lower() in words]
+            if named:
+                snap["businesses_you_asked_about"] = [lead_full(r) for r in named[:5]]
         return snap
 
     def claude_path(self):
@@ -1095,6 +1291,20 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         if parts[0] == "locations":
             return self.locations_api(method, parts)
+        if parts[0] == "research":
+            if method == "GET":
+                return research_status()
+            if method == "POST":
+                b = self.body()
+                ids = b.get("ids")
+                if not ids:  # everything in the current area that hasn't been researched yet
+                    with db_lock:
+                        where, args = area_filter(conn, "l")
+                        ids = [r["id"] for r in conn.execute(
+                            "SELECT l.id FROM leads l WHERE coalesce(l.research_status,'') IN ('','failed','paused')" + NOT_DEMO + where, args)]
+                research_state["last_error"] = None
+                queue_research(ids)
+                return {"queued": len(ids), **research_status()}
         if parts[0] == "find-leads" and method == "POST":
             b = self.body()
             text = (b.get("text") or "").strip()
@@ -1131,6 +1341,29 @@ class Handler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE agents SET status='working', task=?, updated_at=? WHERE key=? AND status!='working'",
                                  ("Chatting with you", now(), key))
                     conn.commit()
+                if key in ("master", "research", "lead_finder") and RESEARCH_WORDS.search(message):
+                    with db_lock:
+                        low = message.lower()
+                        named = [r["id"] for r in conn.execute("SELECT id, business FROM leads") if len(r["business"]) > 3 and r["business"].lower() in low]
+                        if not named:
+                            where, args = area_filter(conn, "l")
+                            named = [r["id"] for r in conn.execute(
+                                "SELECT l.id FROM leads l WHERE coalesce(l.research_status,'') IN ('','failed','paused')" + NOT_DEMO + where, args)]
+                        agent_note(key if key != "research" else "master", "research", f"Look up full details for {len(named)} businesses")
+                        conn.commit()
+                    research_state["last_error"] = None
+                    if named:
+                        queue_research(named)
+                    reply = (f"On it. The **Research Agent** is looking up {len(named)} {'business' if len(named) == 1 else 'businesses'} on the web, one at a time: "
+                             "owner, phone, email, address, hours, services, reviews and social pages. Each lead fills in as it finishes, "
+                             "and you'll see it in the lead's **Business info** on the [Map](#map) or in [Leads](#leads). "
+                             "This uses your Claude Pro limits, about one search session per business."
+                             if named else "Every business in your area has already been researched. Ask me about any of them by name.")
+                    with db_lock:
+                        cur = conn.execute("INSERT INTO chat_messages (agent_key,role,text,created_at) VALUES (?,?,?,?)",
+                                           (key, "assistant", reply, now()))
+                        conn.commit()
+                        return dict(conn.execute("SELECT * FROM chat_messages WHERE id=?", (cur.lastrowid,)).fetchone())
                 if key in ("master", "lead_finder") and wants_leads(message):
                     try:
                         out = hunt_leads(message)
@@ -1144,7 +1377,7 @@ class Handler(BaseHTTPRequestHandler):
                         msg = dict(conn.execute("SELECT * FROM chat_messages WHERE id=?", (cur.lastrowid,)).fetchone())
                     msg["leads_found"] = out.get("found", 0)
                     return msg
-                prompt = agent_ai.build_prompt(dict(agent), self.snapshot(key), history, message)
+                prompt = agent_ai.build_prompt(dict(agent), self.snapshot(key, message), history, message)
                 try:
                     reply = agent_ai.ask(self.claude_path(), prompt, str(DATA_DIR / "agent-chat"))
                 except agent_ai.AIError as e:
@@ -1624,6 +1857,9 @@ def main():
         if a.startswith("--port="):
             port = int(a.split("=", 1)[1])
     conn = init_db(reset=reset)
+    waiting = [r["id"] for r in conn.execute("SELECT id FROM leads WHERE research_status='queued'")]
+    if waiting:  # pick up research that was still waiting when the app last stopped
+        queue_research(waiting)
     server = ThreadingHTTPServer((HOST, port), Handler)
     url = f"http://localhost:{port}"
     print(f"\n  WebTheory Command Center is running at {url}")

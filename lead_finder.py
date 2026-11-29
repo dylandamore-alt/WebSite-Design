@@ -16,7 +16,10 @@ import urllib.request
 
 import geo
 
-OVERPASS = os.environ.get("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+# Free public map search servers; if one is busy the next is tried.
+OVERPASS = ([os.environ["OVERPASS_URL"]] if os.environ.get("OVERPASS_URL") else
+            ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+             "https://maps.mail.ru/osm/tools/overpass/api/interpreter"])
 MAX_SEARCH_MILES = 25
 
 # Friendly names for OpenStreetMap tags.
@@ -121,16 +124,19 @@ def _query(lat, lng, meters, tags, limit):
 
 def _call(q):
     data = urllib.parse.urlencode({"data": q}).encode()
-    req = urllib.request.Request(OVERPASS, data=data, headers={"User-Agent": geo.USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=90) as r:
-            return json.loads(r.read()).get("elements", [])
-    except urllib.error.HTTPError as e:
-        if e.code in (429, 504):
-            raise FinderError("The free map search is busy right now. Try again in a minute.")
-        raise FinderError("The map search didn't answer. Try again in a minute.")
-    except Exception:
-        raise FinderError("Couldn't reach the map search. Check that your Mac is online and try again.")
+    busy = False
+    for url in OVERPASS:
+        req = urllib.request.Request(url, data=data, headers={"User-Agent": geo.USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return json.loads(r.read()).get("elements", [])
+        except urllib.error.HTTPError as e:
+            busy = busy or e.code in (429, 504)
+        except Exception:
+            pass
+    if busy:
+        raise FinderError("The free map search is busy right now. Try again in a minute.")
+    raise FinderError("Couldn't reach the map search. Check that your Mac is online and try again.")
 
 
 def _category(t):
@@ -174,6 +180,7 @@ def _lead(el, center):
         "lat": lat, "lng": lng,
         "distance": geo.miles_between(center[0], center[1], lat, lng),
         "why": why,
+        "map_info": {k: v for k, v in t.items() if not k.startswith(("source", "check_date", "note:", "fixme", "survey"))},
     }
 
 
