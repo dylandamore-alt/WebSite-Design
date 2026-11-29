@@ -8,6 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
 </head>
 <body>
   <header class="topbar">
@@ -22,11 +23,16 @@
       <a href="#overview" data-tab="overview">Overview</a>
       <a href="#leads" data-tab="leads">Leads</a>
       <a href="#websites" data-tab="websites">Websites</a>
+      <a href="#map" data-tab="map">Map</a>
       <a href="#sales" data-tab="sales">Sales</a>
       <a href="#agents" data-tab="agents">Agents</a>
       <a href="#finances" data-tab="finances">Finances</a>
     </nav>
     <div class="topbar-right">
+      <div class="loc-wrap" id="locWrap">
+        <button class="loc-pill" id="locBtn" aria-haspopup="true" aria-expanded="false" title="Choose the area you're searching"><span class="pin">📍</span><span id="locLabel">All areas</span><span class="caret">▾</span></button>
+        <div class="loc-pop" id="locPop" hidden></div>
+      </div>
       <span class="live-pill" id="livePill" title="Agent activity simulation"><i></i>Live</span>
       <button class="icon-btn" id="settingsBtn" title="Settings" aria-label="Settings">⚙️</button>
       <div class="avatar" title="Dylan, CEO">D</div>
@@ -45,6 +51,7 @@
   </div>
   <div id="toast" class="toast" role="status"></div>
 
+  <script src="/vendor/leaflet/leaflet.js"></script>
   <script src="/neural.js"></script>
   <script src="/app.js"></script>
 </body>

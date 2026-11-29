@@ -26,11 +26,16 @@ You can also double-click **`start.command`** in Finder. (The first time, macOS 
 | **Overview** | Leads discovered, qualified businesses, websites built and monthly revenue. A live mini map of your agents, the sales pipeline and a live feed. |
 | **Leads** | Your built-in CRM. Search and filter every business, click one to see details, change its stage, add notes, or create a demo website for it. |
 | **Websites** | Demo websites for leads, previewed right on your Mac. Run a QA check and mark a site "Ready to show" or "Live". |
+| **Map** | Every lead on a real map, colored by stage. The circle shows your search area; the list on the right shows who's in range, nearest first. Click a dot to open that lead. **Search this map area** saves whatever you're looking at as a new place. |
 | **Sales** | Drag businesses through Discovered → Qualified → Demo created → Contacted → Converted. Outreach emails wait here for your approval. Approving opens the email **as a draft in your own mail app**; nothing is ever sent for you. |
 | **Agents** | A 3D neural "brain": the Master Agent floats in the middle and your 8 specialist agents orbit around it, linked by glowing "strings of memory". When work moves from one agent to another, a pulse of light travels along the string. Drag to spin it, scroll to zoom, and click an agent to select it. **Open agent ›** goes inside that agent, where you can chat with it and edit its instructions, tasks, settings and history. |
 | **Finances** | Revenue, expenses, profit and recurring income, a 6-month chart, and a place to add income or expenses. |
 
 The **Live** button in the top right turns the agent activity simulation on or off.
+
+### Choosing your area (📍 at the top)
+
+The 📍 button at the top of every page sets the area you're working on. Type a city, ZIP code or address, pick a range in miles (5 to 100), and every page then only shows businesses inside that circle. The agents are told which area you picked, too. Switch between saved places any time, change the range with the slider, or pick **All areas** to see everything. Places are looked up with OpenStreetMap's free search (no account needed), and new leads are put on the map from their address automatically.
 
 ## Editing things
 
@@ -73,6 +78,8 @@ If chat says Claude Code isn't signed in, open Terminal, type `claude`, and sign
 - `app.py`: the server, database and demo data. Uses only Python's built-in libraries.
 - `static/`: the dashboard itself (HTML, CSS and JavaScript, no build step).
   - `static/neural.js`: the animated agent network.
+  - `static/vendor/leaflet/`: the map library ([Leaflet](https://leafletjs.com), BSD-2 license). Map tiles come from OpenStreetMap.
+- `geo.py`: finds places on the map and measures distances.
 - Agents: Master Agent (COO), Lead Finder, Research, Design, Development, Quality Control, Sales, Account Manager and Finance. Right now their activity is simulated; the next step is connecting them to real Claude Code work.
 
 ## Screenshots
