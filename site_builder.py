@@ -286,6 +286,10 @@ def render_site(site, lead, site_id, offer=None):
         stats_html = ((f"<div class='stat'><b>{e(rating)}★</b><span>Customer rating</span></div>" if rating else "")
                       + f"<div class='stat'><b>{len(services)}+</b><span>{offer_title}</span></div>"
                       + f"<div class='stat'><b>100%</b><span>Local to {city}</span></div>")
+    rated = ("Rated " + e(rating) + " out of 5 by our neighbors.") if rating else "Kind words from our customers."
+    reviews_section = ('<section id="reviews" class="alt"><div class="wrap">\n'
+                       '  <h2 class="reveal">What customers say</h2><p class="lead reveal">' + rated + '</p>\n'
+                       '  <div class="grid">' + reviews_html + '</div>\n</div></section>') if reviews_html else ""
     if offer:
         price = f"${offer['setup']:,.0f} setup + ${offer['monthly']:,.0f}/month"
         claim_btn = (f'<a class="claim-btn" href="{e(offer["url"])}" target="_blank" rel="noopener">Claim this website</a>' if offer.get("url")
@@ -413,10 +417,7 @@ body:has(.claim) footer{{padding-bottom:110px}} body:has(.claim) .fab{{bottom:96
   <div class="gallery">{gallery_html}</div>
 </div></section>
 
-{f"""<section id="reviews" class="alt"><div class="wrap">
-  <h2 class="reveal">What customers say</h2><p class="lead reveal">{'Rated ' + e(rating) + ' out of 5 by our neighbors.' if rating else 'Kind words from our customers.'}</p>
-  <div class="grid">{reviews_html}</div>
-</div></section>""" if reviews_html else ""}
+{reviews_section}
 
 <section id="visit"><div class="wrap">
   <h2 class="reveal">Hours &amp; location</h2><p class="lead reveal">{e(address) or 'Serving ' + city + ' and nearby'}</p>
