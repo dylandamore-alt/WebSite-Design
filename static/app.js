@@ -167,6 +167,58 @@
     return $(".modal-card", m);
   }
   function closeModal() { $("#modal").classList.remove("open"); $("#modal").setAttribute("aria-hidden", "true"); }
+
+  // A pop-up form built from a list of fields. Used by every "Edit" button.
+  // field: { name, label, type: text|textarea|select|number|date|color|range, value, options: [[value,label]], half: true }
+  function formModal({ title, intro, fields, submit = "Save", onSubmit, onDelete }) {
+    const input = (f) => {
+      const v = f.value ?? "";
+      if (f.type === "textarea") return `<textarea class="input" name="${f.name}" rows="${f.rows || 4}">${esc(v)}</textarea>`;
+      if (f.type === "select") return `<select class="input" name="${f.name}">${f.options.map(([k, l]) => `<option value="${esc(k)}" ${String(k) === String(v) ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+      if (f.type === "range") return `<div class="range"><input type="range" name="${f.name}" min="0" max="100" value="${esc(v)}" oninput="this.nextElementSibling.textContent=this.value+'%'"><b>${esc(v)}%</b></div>`;
+      return `<input class="input" name="${f.name}" type="${f.type || "text"}" value="${esc(v)}" ${f.required ? "required" : ""} ${f.type === "number" ? 'step="0.01" min="0"' : ""} placeholder="${esc(f.placeholder || "")}">`;
+    };
+    const rows = [];
+    for (let i = 0; i < fields.length; i++) {
+      const f = fields[i], g = fields[i + 1];
+      const cell = (x) => `<label>${esc(x.label)}${input(x)}</label>`;
+      if (f.half && g && g.half) { rows.push(`<div class="pair">${cell(f)}${cell(g)}</div>`); i++; }
+      else rows.push(cell(f));
+    }
+    const card = openModal(`
+      <h2 style="margin-bottom:${intro ? 6 : 16}px">${esc(title)}</h2>
+      ${intro ? `<p class="muted" style="margin:0 0 16px">${esc(intro)}</p>` : ""}
+      <form class="form" id="genericForm">
+        ${rows.join("")}
+        <div class="toolbar" style="justify-content:flex-end">
+          ${onDelete ? `<button type="button" class="btn danger" id="formDelete" style="margin-right:auto">🗑 Delete</button>` : ""}
+          <button type="button" class="btn" data-close>Cancel</button><button class="btn primary">${esc(submit)}</button>
+        </div>
+      </form>`);
+    $("#genericForm", card).addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target));
+      try { await onSubmit(data); closeModal(); } catch (err) { toast(err.message); }
+    });
+    if (onDelete) confirmButton($("#formDelete", card), async () => { await onDelete(); closeModal(); });
+    return card;
+  }
+
+  // A delete button that asks "Sure?" first, so nothing is removed by accident.
+  function confirmButton(btn, action) {
+    const label = btn.innerHTML;
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (btn.dataset.sure !== "1") {
+        btn.dataset.sure = "1"; btn.textContent = "Click again to delete";
+        setTimeout(() => { btn.dataset.sure = ""; btn.innerHTML = label; }, 3000);
+        return;
+      }
+      try { await action(); } catch (err) { toast(err.message); }
+    });
+  }
+  const editBtn = (attr, id, text = "✏️ Edit") => `<button class="btn small" ${attr}="${id}" title="Edit">${text}</button>`;
+  const delBtn = (attr, id) => `<button class="btn small danger" ${attr}="${id}" title="Delete">🗑</button>`;
   document.addEventListener("click", (e) => {
     if (e.target.matches("#drawer [data-close], #drawer [data-close] *")) closeDrawer();
     if (e.target.matches("#modal [data-close], #modal [data-close] *")) closeModal();
@@ -188,17 +240,17 @@
 
     view.innerHTML = `
       <div class="page-head">
-        <div><h1>${hello}, Dylan</h1><p>Here's what your agency is doing today, ${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}.</p></div>
+        <div><h1>${hello}, Dylan</h1><p>Here's what your agency is doing today, ${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}. Click any number to open and edit it.</p></div>
         <div class="toolbar">
           ${k.pending_approvals ? `<a class="btn" href="#sales">Review approvals <span class="badge pending">${k.pending_approvals}</span></a>` : ""}
           <button class="btn glow" id="findLeads">Find new leads</button>
         </div>
       </div>
       <div class="grid kpis">
-        ${kpi("Leads discovered", num(k.leads), `<b>+${k.new_leads_week}</b> this week`, "#0ea5e9", "🔎")}
-        ${kpi("Qualified businesses", num(k.qualified), `${Math.round((k.qualified / (k.leads || 1)) * 100)}% of all leads`, "#14b8a6", "✅")}
-        ${kpi("Websites built", num(k.websites), "Previews on this Mac", "#8b5cf6", "🖥️")}
-        ${kpi("Monthly revenue", money(k.revenue), `${revDelta >= 0 ? "<b>+" + revDelta + "%</b>" : revDelta + "%"} vs last month`, "#ec4899", "💸")}
+        ${kpi("Leads discovered", num(k.leads), `<b>+${k.new_leads_week}</b> this week`, "#0ea5e9", "🔎", "#leads")}
+        ${kpi("Qualified businesses", num(k.qualified), `${Math.round((k.qualified / (k.leads || 1)) * 100)}% of all leads`, "#14b8a6", "✅", "#leads?stage=qualified")}
+        ${kpi("Websites built", num(k.websites), "Previews on this Mac", "#8b5cf6", "🖥️", "#websites")}
+        ${kpi("Monthly revenue", money(k.revenue), `${revDelta >= 0 ? "<b>+" + revDelta + "%</b>" : revDelta + "%"} vs last month`, "#ec4899", "💸", "#finances")}
       </div>
       <div class="grid two" style="margin-top:18px">
         <section class="card">
@@ -248,12 +300,13 @@
     });
   }
 
-  function kpi(label, value, delta, accent, icon) {
-    return `<div class="card kpi" style="--accent:${accent}">
+  function kpi(label, value, delta, accent, icon, href) {
+    const tag = href ? "a" : "div";
+    return `<${tag} class="card kpi ${href ? "kpi-link" : ""}" ${href ? `href="${href}" title="Open ${esc(label.toLowerCase())} to edit"` : ""} style="--accent:${accent}">
       <div class="label"><span class="ic" aria-hidden="true">${icon}</span>${esc(label)}</div>
       <div class="value">${value}</div>
       <div class="delta">${delta}</div>
-    </div>`;
+    </${tag}>`;
   }
 
   // ======================================================================
@@ -279,7 +332,7 @@
           <input class="input" id="leadSearch" placeholder="Search name, city, type…" value="${esc(state.leadFilter.q)}" style="width:240px">
         </div>
         <div class="table-wrap"><table>
-          <thead><tr><th>Business</th><th class="hide-sm">City</th><th class="hide-sm">Contact</th><th>Stage</th><th class="hide-sm">Rating</th><th class="hide-sm">Added</th></tr></thead>
+          <thead><tr><th>Business</th><th class="hide-sm">City</th><th class="hide-sm">Contact</th><th>Stage</th><th class="hide-sm">Rating</th><th class="hide-sm">Added</th><th class="num">Actions</th></tr></thead>
           <tbody id="leadRows"></tbody>
         </table></div>
       </div>`;
@@ -296,8 +349,16 @@
           <td>${badge(l.stage, STAGE_LABEL[l.stage])}</td>
           <td class="hide-sm">${l.rating ? "★ " + l.rating : "–"}</td>
           <td class="hide-sm muted">${timeAgo(l.created_at)}</td>
-        </tr>`).join("") : `<tr><td colspan="6" class="empty">No leads match</td></tr>`;
+          <td class="num"><div class="row-actions">${editBtn("data-edit-lead", l.id)}${delBtn("data-del-lead", l.id)}</div></td>
+        </tr>`).join("") : `<tr><td colspan="7" class="empty">No leads match</td></tr>`;
       $$("#leadRows tr[data-id]").forEach((tr) => tr.addEventListener("click", () => showLead(+tr.dataset.id, () => route())));
+      $$("[data-edit-lead]").forEach((b) => b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        leadForm(all.find((l) => l.id === +b.dataset.editLead), () => route());
+      }));
+      $$("[data-del-lead]").forEach((b) => confirmButton(b, async () => {
+        await api("DELETE", "leads/" + b.dataset.delLead); toast("Lead deleted"); route();
+      }));
     };
     paint();
 
@@ -329,12 +390,19 @@
           <label>Stage<select class="input" name="stage">${STAGES.map(([k, v]) => `<option value="${k}" ${l.stage === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
         </div>
         <label>Address<input class="input" name="address" value="${esc(l.address)}"></label>
+        <div class="pair">
+          <label>Rating (stars)<input class="input" name="rating" type="number" step="0.1" min="0" max="5" value="${esc(l.rating)}"></label>
+          <label>Monthly fee $ (if a customer)<input class="input" name="monthly_fee" type="number" step="1" min="0" value="${esc(l.monthly_fee || 0)}"></label>
+        </div>
+        <label>Where it was found<input class="input" name="source" value="${esc(l.source)}"></label>
         <label>Notes<textarea class="input" name="notes">${esc(l.notes)}</textarea></label>
         <div class="toolbar" style="justify-content:flex-end"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">${lead ? "Save" : "Add lead"}</button></div>
       </form>`);
     $("#leadForm", card).addEventListener("submit", async (e) => {
       e.preventDefault();
       const data = Object.fromEntries(new FormData(e.target));
+      data.rating = data.rating === "" ? null : +data.rating;
+      data.monthly_fee = +data.monthly_fee || 0;
       try {
         if (lead) await api("PUT", "leads/" + lead.id, data);
         else await api("POST", "leads", data);
@@ -370,7 +438,7 @@
       ${l.notes ? `<p style="background:var(--bg);padding:12px;border-radius:10px">${esc(l.notes)}</p>` : ""}
       <h3 style="font-size:15px;margin:22px 0 8px">Activity</h3>
       <form id="noteForm" class="toolbar" style="margin-bottom:12px"><input class="input" name="text" placeholder="Add a note or a call summary…" style="flex:1"><button class="btn primary">Add</button></form>
-      <div class="timeline">${l.activities.map((a) => `<div class="tl ${esc(a.kind)}"><div class="d"></div><div><div>${esc(a.text)}</div><div class="when">${timeAgo(a.created_at)}</div></div></div>`).join("")}</div>
+      <div class="timeline">${l.activities.map((a) => `<div class="tl ${esc(a.kind)}"><div class="d"></div><div><div>${esc(a.text)}</div><div class="when">${timeAgo(a.created_at)} · <button class="link" data-edit-note="${a.id}">Edit</button> · <button class="link danger" data-del-note="${a.id}">Delete</button></div></div></div>`).join("")}</div>
       <div style="margin-top:22px"><button class="btn small danger" id="delLead">Delete lead</button></div>`);
 
     $("#stageSel", panel).addEventListener("change", async (e) => {
@@ -384,6 +452,14 @@
       tick(); showLead(id, onChange); onChange && onChange();
     });
     $("#editLead", panel).addEventListener("click", () => leadForm(l, () => { showLead(id, onChange); onChange && onChange(); }));
+    $$("[data-edit-note]", panel).forEach((b) => b.addEventListener("click", () => {
+      const a = l.activities.find((x) => x.id === +b.dataset.editNote);
+      formModal({ title: "Edit note", fields: [{ name: "text", label: "Note", type: "textarea", value: a.text }],
+        onSubmit: async (d) => { await api("PUT", "activities/" + a.id, d); toast("Note saved"); showLead(id, onChange); } });
+    }));
+    $$("[data-del-note]", panel).forEach((b) => confirmButton(b, async () => {
+      await api("DELETE", "activities/" + b.dataset.delNote); toast("Note deleted"); showLead(id, onChange);
+    }));
     $("#noteForm", panel).addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = e.target.text.value.trim();
@@ -420,16 +496,33 @@
               <div class="row muted" style="font-size:12px"><span><span class="swatch" style="background:${esc(s.color)}"></span> ${esc(s.template)} template</span><span>${s.qa_score ? "QA score " + s.qa_score : "Not tested yet"}</span></div>
               <div class="toolbar">
                 <a class="btn small" href="/preview/${s.id}" target="_blank">Preview ↗</a>
-                ${s.status === "draft" || s.status === "in_review" ? `<button class="btn small" data-qa="${s.id}">Run QA check</button>` : ""}
-                <select class="input" data-status="${s.id}" style="padding:4px 8px;font-size:12px;margin-left:auto">${Object.entries(SITE_STATUS).map(([k, v]) => `<option value="${k}" ${s.status === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+                ${editBtn("data-edit-site", s.id)}
+                ${s.status === "draft" || s.status === "in_review" ? `<button class="btn small" data-qa="${s.id}">Run QA</button>` : ""}
+                <span style="margin-left:auto">${delBtn("data-del-site", s.id)}</span>
               </div>
             </div>
           </article>`).join("") : `<div class="card empty">No websites yet. Create one from a qualified lead.</div>`}
       </div>`;
 
-    $$("[data-status]", view).forEach((sel) => sel.addEventListener("change", async () => {
-      await api("PUT", "websites/" + sel.dataset.status, { status: sel.value });
-      toast("Status updated"); route();
+    const COLORS = ["#6366f1", "#0ea5e9", "#14b8a6", "#ec4899", "#f97316", "#22c55e", "#8b5cf6", "#ef4444"];
+    $$("[data-edit-site]", view).forEach((b) => b.addEventListener("click", () => {
+      const s = sites.find((x) => x.id === +b.dataset.editSite);
+      formModal({
+        title: "Edit website", intro: "Changes show up in the preview right away.",
+        fields: [
+          { name: "name", label: "Website name", value: s.name, required: true },
+          { name: "tagline", label: "Tagline (the line under the name)", value: s.tagline },
+          { name: "template", label: "Template", type: "select", value: s.template, options: [["classic", "Classic"], ["bold", "Bold"], ["minimal", "Minimal"]], half: true },
+          { name: "color", label: "Main color", type: "color", value: s.color, half: true },
+          { name: "status", label: "Status", type: "select", value: s.status, options: Object.entries(SITE_STATUS), half: true },
+          { name: "qa_score", label: "QA score (0 to 100)", type: "number", value: s.qa_score ?? "", half: true },
+        ],
+        onSubmit: async (d) => { d.qa_score = d.qa_score === "" ? null : Math.round(+d.qa_score); await api("PUT", "websites/" + s.id, d); toast("Website saved"); route(); },
+        onDelete: async () => { await api("DELETE", "websites/" + s.id); toast("Website deleted"); route(); },
+      });
+    }));
+    $$("[data-del-site]", view).forEach((b) => confirmButton(b, async () => {
+      await api("DELETE", "websites/" + b.dataset.delSite); toast("Website deleted"); route();
     }));
     $$("[data-qa]", view).forEach((b) => b.addEventListener("click", async () => {
       b.disabled = true; b.textContent = "Testing…";
@@ -441,7 +534,6 @@
     }));
     $("#newSite").addEventListener("click", async () => {
       const leads = (await api("GET", "leads")).filter((l) => !l.website_id && l.stage !== "discovered");
-      const colors = ["#6366f1", "#0ea5e9", "#14b8a6", "#ec4899", "#f97316", "#22c55e", "#8b5cf6", "#ef4444"];
       const card = openModal(`
         <h2 style="margin-bottom:6px">New demo website</h2>
         <p class="muted" style="margin:0 0 16px">The Design and Development Agents build it from the lead's details.</p>
@@ -449,7 +541,7 @@
           <label>For which business?<select class="input" name="lead_id" required>${leads.map((l) => `<option value="${l.id}">${esc(l.business)} (${esc(l.city)})</option>`).join("")}</select></label>
           <div class="pair">
             <label>Template<select class="input" name="template"><option value="classic">Classic</option><option value="bold">Bold</option><option value="minimal">Minimal</option></select></label>
-            <label>Main color<select class="input" name="color">${colors.map((c) => `<option value="${c}" style="color:${c}">● ${c}</option>`).join("")}</select></label>
+            <label>Main color<input class="input" type="color" name="color" value="${COLORS[Math.floor(Math.random() * COLORS.length)]}"></label>
           </div>
           <label>Tagline (optional)<input class="input" name="tagline" placeholder="Leave empty for a suggested one"></label>
           <div class="toolbar" style="justify-content:flex-end"><button type="button" class="btn" data-close>Cancel</button><button class="btn glow">Build it</button></div>
@@ -477,7 +569,8 @@
 
     view.innerHTML = `
       <div class="page-head">
-        <div><h1>Sales</h1><p>Drag a business card to move it along the pipeline.</p></div>
+        <div><h1>Sales</h1><p>Drag a business card to move it along the pipeline. Click a card to edit it.</p></div>
+        <div class="toolbar"><button class="btn" id="newDraft">✉️ New email draft</button><a class="btn primary" href="#leads">+ Add lead</a></div>
       </div>
       <section class="card" style="margin-bottom:18px">
         <div class="card-head"><div><h2>Outreach waiting for your approval</h2><div class="sub">Nothing is ever sent for you. Approving opens the email in your own mail app as a draft.</div></div>${pending.length ? badge("pending", pending.length + " pending") : badge("approved", "All clear")}</div>
@@ -526,6 +619,25 @@
       await api("PUT", "drafts/" + b.dataset.reject, { status: "rejected" });
       toast("Draft rejected"); route();
     }));
+    const draftFields = (d = {}) => [
+      { name: "lead_id", label: "To which business?", type: "select", value: d.lead_id || "", options: [["", "Not linked"], ...leads.filter((l) => l.stage !== "discovered").map((l) => [l.id, `${l.business} (${l.city})`])] },
+      { name: "subject", label: "Subject", value: d.subject, required: true },
+      { name: "body", label: "Message", type: "textarea", rows: 10, value: d.body },
+    ];
+    $("#newDraft").addEventListener("click", () => formModal({
+      title: "New email draft", intro: "It waits here for your approval. Nothing is sent automatically.", submit: "Save draft",
+      fields: draftFields({ body: "Hi ,\n\n\n\nBest,\nDylan" }),
+      onSubmit: async (d) => { d.lead_id = d.lead_id ? +d.lead_id : null; await api("POST", "drafts", d); toast("Draft saved"); route(); },
+    }));
+    $$("[data-edit-draft]", view).forEach((b) => b.addEventListener("click", () => {
+      const d = drafts.find((x) => x.id === +b.dataset.editDraft);
+      formModal({ title: "Edit email draft", fields: draftFields(d).slice(1),
+        onSubmit: async (v) => { await api("PUT", "drafts/" + d.id, v); toast("Draft saved"); route(); },
+        onDelete: async () => { await api("DELETE", "drafts/" + d.id); toast("Draft deleted"); route(); } });
+    }));
+    $$("[data-del-draft]", view).forEach((b) => confirmButton(b, async () => {
+      await api("DELETE", "drafts/" + b.dataset.delDraft); toast("Draft deleted"); route();
+    }));
     $$("[data-copy]", view).forEach((b) => b.addEventListener("click", async () => {
       const d = drafts.find((x) => x.id === +b.dataset.copy);
       try { await navigator.clipboard.writeText(`Subject: ${d.subject}\n\n${d.body}`); toast("Copied to clipboard"); } catch (e) { toast("Could not copy"); }
@@ -536,7 +648,7 @@
     return `<div class="draft">
       <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><div><b>${esc(d.subject)}</b><div class="muted" style="font-size:12px">To ${esc(d.contact_name || "")} ${d.email ? "&lt;" + esc(d.email) + "&gt;" : ""} · ${esc(d.business || "")}</div></div>${badge("pending", "Awaiting approval")}</div>
       <pre>${esc(d.body)}</pre>
-      <div class="toolbar"><button class="btn primary small" data-approve="${d.id}">Approve & open as draft</button><button class="btn small" data-copy="${d.id}">Copy text</button><button class="btn small danger" data-reject="${d.id}">Reject</button></div>
+      <div class="toolbar"><button class="btn primary small" data-approve="${d.id}">Approve & open as draft</button><button class="btn small" data-edit-draft="${d.id}">✏️ Edit</button><button class="btn small" data-copy="${d.id}">Copy text</button><button class="btn small" data-reject="${d.id}">Reject</button>${delBtn("data-del-draft", d.id)}</div>
     </div>`;
   }
 
@@ -615,6 +727,7 @@
         <div class="progress"><div style="width:${a.status === "standby" ? 0 : a.progress || 0}%"></div></div>
         <div class="toolbar" style="margin-top:14px">
           ${a.status === "working" ? `<button class="btn small" data-set="standby">Put on standby</button>` : `<button class="btn small primary" data-set="working">Activate</button>`}
+          <button class="btn small" id="editAgent">✏️ Edit agent</button>
           ${a.status === "awaiting_approval" ? `<a class="btn small" href="#sales">Review drafts</a>` : ""}
         </div>
         <div class="chips" style="margin-top:16px">${state.agents.map((x) => `<button class="chip ${x.key === a.key ? "active" : ""}" data-pick="${x.key}"><span class="swatch" style="background:${esc(x.color)};width:8px;height:8px;border-radius:50%"></span> ${esc(x.name.replace(" Agent", ""))}</button>`).join("")}</div>`;
@@ -622,6 +735,23 @@
         await api("PUT", "agents/" + a.key, { status: b.dataset.set });
         setAgents(await api("GET", "agents"));
         paintDetail(); paintStats(); tick();
+      }));
+      $("#editAgent", el).addEventListener("click", () => formModal({
+        title: "Edit " + a.name, intro: "Change what this agent is called, its job, color and what it's working on.",
+        fields: [
+          { name: "name", label: "Name", value: a.name, required: true, half: true },
+          { name: "color", label: "Color", type: "color", value: a.color, half: true },
+          { name: "role", label: "Job description", value: a.role },
+          { name: "status", label: "Status", type: "select", value: a.status, options: Object.entries(STATUS_LABEL) },
+          { name: "task", label: "Doing now", value: a.task || "", placeholder: "e.g. Researching bakeries in Springfield" },
+          { name: "progress", label: "Progress", type: "range", value: a.progress || 0 },
+        ],
+        onSubmit: async (d) => {
+          d.progress = +d.progress;
+          await api("PUT", "agents/" + a.key, d);
+          setAgents(await api("GET", "agents"));
+          paintDetail(); paintStats(); toast("Agent saved"); tick();
+        },
       }));
       $$("[data-pick]", el).forEach((b) => b.addEventListener("click", () => { state.selectedAgent = b.dataset.pick; paintDetail(); }));
     }
@@ -680,12 +810,12 @@
       <section class="card" style="margin-top:18px">
         <div class="card-head"><h2>All transactions</h2><span class="sub">${f.transactions.length} entries</span></div>
         <div class="table-wrap"><table>
-          <thead><tr><th>Date</th><th>Type</th><th>Category</th><th class="hide-sm">Description</th><th class="num">Amount</th><th></th></tr></thead>
+          <thead><tr><th>Date</th><th>Type</th><th>Category</th><th class="hide-sm">Description</th><th class="num">Amount</th><th class="num">Actions</th></tr></thead>
           <tbody>${f.transactions.map((t) => `<tr>
             <td>${shortDate(t.date)}</td><td>${badge(t.kind, t.kind === "income" ? "Income" : "Expense")}</td><td>${esc(t.category)}</td>
             <td class="hide-sm muted">${esc(t.description)}</td>
             <td class="num ${t.kind === "income" ? "amount-income" : "amount-expense"}">${t.kind === "income" ? "+" : "−"}${money(t.amount, true)}</td>
-            <td class="num"><button class="btn small ghost" data-del="${t.id}" title="Delete">✕</button></td></tr>`).join("")}</tbody>
+            <td class="num"><div class="row-actions">${editBtn("data-edit-tx", t.id)}${delBtn("data-del", t.id)}</div></td></tr>`).join("")}</tbody>
         </table></div>
       </section>`;
 
@@ -698,9 +828,24 @@
       data.lead_id = data.lead_id ? +data.lead_id : null;
       try { await api("POST", "transactions", data); toast("Saved"); route(); } catch (err) { toast(err.message); }
     });
-    $$("[data-del]", view).forEach((b) => b.addEventListener("click", async () => {
-      if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = "Sure?"; return; }
+    $$("[data-del]", view).forEach((b) => confirmButton(b, async () => {
       await api("DELETE", "transactions/" + b.dataset.del); toast("Deleted"); route();
+    }));
+    $$("[data-edit-tx]", view).forEach((b) => b.addEventListener("click", () => {
+      const t = f.transactions.find((x) => x.id === +b.dataset.editTx);
+      formModal({
+        title: "Edit " + (t.kind === "income" ? "income" : "expense"),
+        fields: [
+          { name: "kind", label: "Type", type: "select", value: t.kind, options: [["income", "Income"], ["expense", "Expense"]], half: true },
+          { name: "date", label: "Date", type: "date", value: t.date, half: true },
+          { name: "category", label: "Category", value: t.category, required: true, half: true },
+          { name: "amount", label: "Amount $", type: "number", value: t.amount, required: true, half: true },
+          { name: "description", label: "Description", value: t.description },
+          { name: "lead_id", label: "Customer", type: "select", value: t.lead_id || "", options: [["", "Not linked to a customer"], ...leads.map((l) => [l.id, l.business])] },
+        ],
+        onSubmit: async (d) => { d.amount = +d.amount; d.lead_id = d.lead_id ? +d.lead_id : null; await api("PUT", "transactions/" + t.id, d); toast("Saved"); route(); },
+        onDelete: async () => { await api("DELETE", "transactions/" + t.id); toast("Deleted"); route(); },
+      });
     }));
   }
 

@@ -32,6 +32,19 @@ You can also double-click **`start.command`** in Finder. (The first time, macOS 
 
 The **Live** button in the top right turns the agent activity simulation on or off.
 
+## Editing things
+
+Everything in the app can be changed with buttons, and every change is saved to your database straight away.
+
+- **✏️ Edit** opens a small form. Click **Save** to keep the changes or **Cancel** to leave things as they were.
+- **🗑** deletes something. It asks you to click a second time, so nothing gets deleted by accident.
+- **Leads:** Edit and delete buttons are on every row. Click a lead to change its stage, add notes, and edit or delete notes.
+- **Websites:** change the name, tagline, template, color, status and QA score, or delete a site.
+- **Sales:** write a new email draft, and edit, reject or delete drafts. Drag cards to change their stage.
+- **Agents:** **Edit agent** changes an agent's name, job, color, status, current task and progress. While the simulation is running, it leaves an agent you edited alone for 15 minutes.
+- **Finances:** add, edit or delete income and expenses.
+- **Overview:** the numbers are worked out from your data, so they update by themselves. Click a number to jump to the tab where you can change what's behind it.
+
 ## Your data
 
 - Everything is stored in `data/agency.db` (SQLite) on your Mac. It is not uploaded to GitHub.

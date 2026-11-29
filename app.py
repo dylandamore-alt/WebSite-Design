@@ -481,8 +481,15 @@ def summary(conn):
     }
 
 
+# Agents you edited by hand keep your changes: the simulation leaves them alone for a while.
+MANUAL_HOLD_SECONDS = 15 * 60
+manual_until = {}
+
+
 def simulate_step(conn, rnd=random):
     """Pretend one piece of work moves between two agents (demo animation)."""
+    t = datetime.now().timestamp()
+    held = lambda key: manual_until.get(key, 0) > t
     frm, to, msg = rnd.choice(HANDOFFS)
     leads = rows(conn.execute("SELECT business FROM leads ORDER BY RANDOM() LIMIT 1"))
     text = fill_message(msg, rnd, leads)
@@ -496,12 +503,14 @@ def simulate_step(conn, rnd=random):
         "account": "Following up with customers", "finance": "Updating the books",
         "master": "Coordinating today's work",
     }
-    conn.execute("UPDATE agents SET status='working', task=?, progress=?, updated_at=? WHERE key=?",
-                 (tasks[to], rnd.randint(5, 40), ts, to))
-    conn.execute("UPDATE agents SET tasks_done=tasks_done+1, progress=100, updated_at=? WHERE key=? AND key!='master'",
-                 (ts, frm))
+    if not held(to):
+        conn.execute("UPDATE agents SET status='working', task=?, progress=?, updated_at=? WHERE key=?",
+                     (tasks[to], rnd.randint(5, 40), ts, to))
+    conn.execute("UPDATE agents SET tasks_done=tasks_done+1, updated_at=? WHERE key=? AND key!='master'", (ts, frm))
+    if not held(frm):
+        conn.execute("UPDATE agents SET progress=100 WHERE key=? AND key!='master'", (frm,))
     # Occasionally put an idle agent back on standby so it doesn't all look busy.
-    if rnd.random() < 0.35:
+    if rnd.random() < 0.35 and not held(frm):
         conn.execute("UPDATE agents SET status='standby', task=NULL, progress=0 WHERE key=? AND status='working' AND key NOT IN ('master', ?)",
                      (frm, to))
     conn.execute("DELETE FROM agent_events WHERE id < ?", (cur.lastrowid - 300,))
@@ -795,6 +804,18 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
 
         if res == "drafts":
+            if method == "POST" and ident is None:
+                b = self.body()
+                if not (b.get("subject") or "").strip() or not (b.get("body") or "").strip():
+                    raise ApiError(400, "Subject and message are required")
+                cur = conn.execute("INSERT INTO drafts (lead_id,subject,body,status,created_at) VALUES (?,?,?,?,?)",
+                                   (b.get("lead_id") or None, b["subject"].strip(), b["body"], "pending", now()))
+                conn.commit()
+                return {"id": cur.lastrowid}, 201
+            if method == "DELETE" and ident:
+                conn.execute("DELETE FROM drafts WHERE id=?", (ident,))
+                conn.commit()
+                return {"ok": True}
             if method == "GET":
                 return rows(conn.execute(
                     "SELECT d.*, l.business, l.email, l.contact_name FROM drafts d LEFT JOIN leads l ON l.id=d.lead_id "
@@ -831,15 +852,33 @@ class Handler(BaseHTTPRequestHandler):
             if method == "PUT" and len(parts) > 1:
                 key = parts[1]
                 b = self.body()
-                if b.get("status") not in ("working", "standby", "awaiting_approval", "paused"):
+                old = conn.execute("SELECT * FROM agents WHERE key=?", (key,)).fetchone()
+                if not old:
+                    raise ApiError(404, "Agent not found")
+                status = b.get("status", old["status"])
+                if status not in ("working", "standby", "awaiting_approval", "paused"):
                     raise ApiError(400, "Unknown status")
-                task = b.get("task")
-                if b["status"] == "working" and not task:
-                    task = "Activated by you"
-                conn.execute("UPDATE agents SET status=?, task=?, progress=?, updated_at=? WHERE key=?",
-                             (b["status"], task if b["status"] != "standby" else None,
-                              5 if b["status"] == "working" else 0, now(), key))
-                if b["status"] == "working" and key != "master":
+                if "task" in b:
+                    task = (b.get("task") or "").strip() or None
+                elif status != old["status"]:
+                    task = "Activated by you" if status == "working" else None
+                else:
+                    task = old["task"]
+                if "progress" in b:
+                    progress = max(0, min(100, int(b.get("progress") or 0)))
+                elif status != old["status"]:
+                    progress = 5 if status == "working" else 0
+                else:
+                    progress = old["progress"]
+                color = b.get("color", old["color"])
+                if not re.fullmatch(r"#[0-9a-fA-F]{6}", color or ""):
+                    raise ApiError(400, "Color must look like #6366f1")
+                name = (b.get("name") or old["name"]).strip()
+                role = (b.get("role") or old["role"]).strip()
+                manual_until[key] = datetime.now().timestamp() + MANUAL_HOLD_SECONDS
+                conn.execute("UPDATE agents SET name=?, role=?, color=?, status=?, task=?, progress=?, updated_at=? WHERE key=?",
+                             (name, role, color, status, task, progress, now(), key))
+                if status == "working" and old["status"] != "working" and key != "master":
                     conn.execute("INSERT INTO agent_events (from_agent,to_agent,message,created_at) VALUES (?,?,?,?)",
                                  ("master", key, "Activated on your request", now()))
                 conn.commit()
@@ -856,8 +895,7 @@ class Handler(BaseHTTPRequestHandler):
             return out
 
         if res == "transactions":
-            if method == "POST":
-                b = self.body()
+            def clean(b):
                 try:
                     amount = float(b.get("amount"))
                 except (TypeError, ValueError):
@@ -865,12 +903,34 @@ class Handler(BaseHTTPRequestHandler):
                 if b.get("kind") not in ("income", "expense") or amount <= 0:
                     raise ApiError(400, "Pick income or expense and a positive amount")
                 d = b.get("date") or date.today().isoformat()
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+                    raise ApiError(400, "Date must look like 2026-11-29")
+                return (b["kind"], (b.get("category") or "Other").strip(), b.get("description") or "", amount, d, b.get("lead_id") or None)
+            if method == "POST":
                 cur = conn.execute("INSERT INTO transactions (kind,category,description,amount,date,lead_id) VALUES (?,?,?,?,?,?)",
-                                   (b["kind"], b.get("category") or "Other", b.get("description") or "", amount, d, b.get("lead_id")))
+                                   clean(self.body()))
                 conn.commit()
                 return {"id": cur.lastrowid}, 201
+            if method == "PUT" and ident:
+                conn.execute("UPDATE transactions SET kind=?,category=?,description=?,amount=?,date=?,lead_id=? WHERE id=?",
+                             clean(self.body()) + (ident,))
+                conn.commit()
+                return {"ok": True}
             if method == "DELETE" and ident:
                 conn.execute("DELETE FROM transactions WHERE id=?", (ident,))
+                conn.commit()
+                return {"ok": True}
+
+        if res == "activities" and ident:
+            if method == "PUT":
+                text = (self.body().get("text") or "").strip()
+                if not text:
+                    raise ApiError(400, "Note text is required")
+                conn.execute("UPDATE activities SET text=? WHERE id=?", (text, ident))
+                conn.commit()
+                return {"ok": True}
+            if method == "DELETE":
+                conn.execute("DELETE FROM activities WHERE id=?", (ident,))
                 conn.commit()
                 return {"ok": True}
 
