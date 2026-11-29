@@ -127,3 +127,71 @@ def ask(claude_path, prompt, workdir, timeout=180):
             raise AIError("The agent couldn't answer: " + msg[:300])
         return text
     raise AIError("This version of Claude Code is too old. Update it with: claude update. (" + last_err[:200] + ")")
+
+
+RESEARCH_PROMPT = """You are the Research Agent for WebTheory, a small web-design agency.
+Look up this local business on the public web (search engines, Google Maps/Yelp listings, Facebook,
+Instagram, BBB, local directories, news) and collect everything a salesperson would want to know.
+
+Business: {business}
+Type: {category}
+Known address: {address}
+Known city: {city}
+Known phone: {phone}
+Map position: {lat}, {lng}
+
+Rules:
+- Only report facts you actually found. Use null when you don't know. Never guess or invent.
+- Make sure it's the same business (same name AND same town).
+- "website" is their own website if one exists (not Facebook/Yelp pages).
+
+Answer with ONLY one JSON object, no other text, with these keys:
+{{"website": str|null, "phone": str|null, "email": str|null, "address": str|null, "city": str|null,
+ "postcode": str|null, "owner": str|null, "contact_name": str|null,
+ "hours": "Mon: 9:00-17:00\\nTue: ..." or null (one line per day, 24h times, "Closed" if closed),
+ "description": str|null (2-3 factual sentences about the business),
+ "services": [str] (each like "Name - short description"), "rating": number|null, "review_count": int|null,
+ "review_summary": str|null (what customers praise or complain about),
+ "facebook": str|null, "instagram": str|null, "yelp": str|null, "google_maps": str|null,
+ "year_founded": str|null, "employees": str|null,
+ "sales_notes": str|null (why they'd benefit from a new website, specific to them),
+ "sources": [str] (URLs you used), "confidence": "high"|"medium"|"low"}}
+"""
+
+
+def research(claude_path, lead, workdir, timeout=300):
+    """Have Claude Code search the web for one business. Returns a dict of what it found."""
+    if not claude_path:
+        raise AIError("Claude Code isn't installed on this Mac yet, so the Research Agent can't look things up.")
+    Path(workdir).mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)  # always the Pro sign-in
+    prompt = RESEARCH_PROMPT.format(**{k: (lead.get(k) if lead.get(k) not in (None, "") else "unknown")
+                                       for k in ("business", "category", "address", "city", "phone", "lat", "lng")})
+    cmd = [claude_path, "-p", "--output-format", "json", "--no-session-persistence",
+           "--allowedTools", "WebSearch,WebFetch", "--disallowedTools", "Bash,Edit,Write,NotebookEdit"]
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=workdir, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AIError("The research took too long.")
+    out = (r.stdout or "").strip()
+    try:
+        data = json.loads(out.splitlines()[-1]) if out else {}
+    except json.JSONDecodeError:
+        data = {"result": out}
+    text = (data.get("result") or "").strip()
+    if data.get("is_error") or r.returncode != 0 or not text:
+        low = (text or r.stderr or out).lower()
+        if "login" in low or "auth" in low:
+            raise AIError("Claude Code on this Mac isn't signed in.")
+        if "limit" in low or "usage" in low:
+            raise AIError("USAGE_LIMIT")
+        raise AIError("Research failed: " + (text or r.stderr or out)[:200])
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        raise AIError("The Research Agent didn't return any details.")
+    try:
+        found = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        raise AIError("The Research Agent's answer couldn't be read.")
+    return found if isinstance(found, dict) else {}

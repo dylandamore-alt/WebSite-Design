@@ -87,3 +87,26 @@ def geocode(query):
     # "Boulder, Boulder County, Colorado" -> "Boulder, Colorado"
     short = ", ".join(dict.fromkeys([parts[0], parts[-1]])) if parts else query
     return float(hit["lat"]), float(hit["lon"]), short
+
+
+def reverse(lat, lng):
+    """Street address for a map point. Returns (street, city, postcode) or None."""
+    url = GEOCODER.replace("/search", "/reverse") + "?" + urllib.parse.urlencode(
+        {"lat": f"{lat:.6f}", "lon": f"{lng:.6f}", "format": "json", "addressdetails": 1, "zoom": 18})
+    with _lock:
+        wait = 1.05 - (time.time() - _last_call[0])
+        if wait > 0:
+            time.sleep(wait)
+        _last_call[0] = time.time()
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "en"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read())
+        except Exception:
+            return None
+    a = (data or {}).get("address") or {}
+    street = " ".join(x for x in [a.get("house_number"), a.get("road")] if x)
+    city = a.get("city") or a.get("town") or a.get("village") or a.get("suburb") or ""
+    if not street and not city:
+        return None
+    return street, city, a.get("postcode") or ""

@@ -416,6 +416,52 @@
     });
   }
 
+
+  // ---------- business info (from the map listing + the Research Agent) ----------
+  const RESEARCH_LABEL = { queued: "⏳ Waiting for the Research Agent", running: "🔍 Research Agent is looking this up…", done: "✓ Researched", failed: "⚠️ Research didn't work last time", paused: "⏸ Research paused (Claude Pro limit)" };
+  function leadDetails(l) { try { return JSON.parse(l.details || "{}") || {}; } catch (e) { return {}; } }
+  const linkOut = (url, label) => url ? `<a href="${esc(/^https?:/i.test(url) ? url : "https://" + url)}" target="_blank" rel="noopener">${esc(label || url)}</a>` : "";
+  function businessInfo(l) {
+    const d = leadDetails(l), w = d.web_research || {}, m = d.map_listing || {};
+    const st = l.research_status || "";
+    const row = (k, v) => v ? `<dt>${k}</dt><dd>${v}</dd>` : "";
+    const social = [w.facebook && linkOut(w.facebook, "Facebook"), w.instagram && linkOut(w.instagram, "Instagram"), w.yelp && linkOut(w.yelp, "Yelp"), w.google_maps && linkOut(w.google_maps, "Google Maps")].filter(Boolean).join(" · ");
+    const mapExtras = ["cuisine", "opening_hours", "description", "operator", "wheelchair", "delivery", "takeaway", "outdoor_seating", "payment:credit_cards", "addr:postcode"]
+      .filter((k) => m[k]).map((k) => `${k.replace(/[_:]/g, " ").replace("addr ", "")}: ${m[k]}`).join(" · ");
+    const busy = ["queued", "running"].includes(st);
+    return `
+      <div class="biz-info">
+        <div class="biz-head"><h3>Business info</h3>
+          <span class="muted">${esc(RESEARCH_LABEL[st] || "Not researched yet")}</span>
+          ${busy ? "" : `<button class="btn small ${st === "done" ? "" : "glow"}" id="researchLead">🔍 ${st === "done" ? "Research again" : "Research this business"}</button>`}</div>
+        ${w.website ? `<div class="biz-warn">⚠️ It already seems to have a website: ${linkOut(w.website)}</div>` : ""}
+        <dl class="kv">
+          ${row("Owner", esc(w.owner || ""))}
+          ${row("Reviews", (l.rating ? "★ " + esc(l.rating) : "") + (w.review_count ? ` from ${esc(w.review_count)} reviews` : "") + (w.review_summary ? `<div class="muted">${esc(w.review_summary)}</div>` : ""))}
+          ${row("Online", social)}
+          ${row("Founded", esc(w.year_founded || ""))}
+          ${row("Team size", esc(w.employees || ""))}
+          ${row("About", esc(l.description || ""))}
+          ${row("Services", l.services ? esc(l.services).replace(/\n/g, "<br>") : "")}
+          ${row("Hours", l.hours ? esc(l.hours).replace(/\n/g, "<br>") : "")}
+          ${row("Map listing", esc(mapExtras))}
+        </dl>
+        ${w.sales_notes ? `<div class="biz-pitch"><b>Sales angle:</b> ${esc(w.sales_notes)}</div>` : ""}
+        ${Array.isArray(w.sources) && w.sources.length ? `<div class="biz-src">Sources: ${w.sources.slice(0, 6).map((u, i) => linkOut(u, String(i + 1))).join(" ")}${w.confidence ? ` · confidence: ${esc(w.confidence)}` : ""}</div>` : ""}
+        ${!busy && st !== "done" ? `<p class="muted" style="font-size:12px;margin:6px 0 0">The Research Agent searches the web for the owner, phone, email, hours, services, reviews and social pages. It uses your Claude Pro limits.</p>` : ""}
+      </div>`;
+  }
+  // Check back until a lead's research has finished, then run done().
+  function waitForResearch(id, done) {
+    clearInterval(waitForResearch["t" + id]);
+    waitForResearch["t" + id] = setInterval(async () => {
+      try {
+        const l = await api("GET", "leads/" + id);
+        if (!["queued", "running"].includes(l.research_status)) { clearInterval(waitForResearch["t" + id]); done(l); }
+      } catch (e) { clearInterval(waitForResearch["t" + id]); }
+    }, 5000);
+  }
+
   async function showLead(id, onChange) {
     const l = await api("GET", "leads/" + id);
     const site = l.websites[0];
@@ -440,6 +486,7 @@
         ${l.monthly_fee ? `<dt>Plan</dt><dd>${money(l.monthly_fee)}/month</dd>` : ""}
       </dl>
       ${l.notes ? `<p style="background:var(--bg);padding:12px;border-radius:10px">${esc(l.notes)}</p>` : ""}
+      ${businessInfo(l)}
       <h3 style="font-size:15px;margin:22px 0 8px">Activity</h3>
       <form id="noteForm" class="toolbar" style="margin-bottom:12px"><input class="input" name="text" placeholder="Add a note or a call summary…" style="flex:1"><button class="btn primary">Add</button></form>
       <div class="timeline">${l.activities.map((a) => `<div class="tl ${esc(a.kind)}"><div class="d"></div><div><div>${esc(a.text)}</div><div class="when">${timeAgo(a.created_at)} · <button class="link" data-edit-note="${a.id}">Edit</button> · <button class="link danger" data-del-note="${a.id}">Delete</button></div></div></div>`).join("")}</div>
@@ -456,6 +503,13 @@
       tick(); showLead(id, onChange); onChange && onChange();
     });
     $("#askPay", panel).addEventListener("click", () => requestPayment(l, () => showLead(id, onChange)));
+    $("#researchLead", panel)?.addEventListener("click", async () => {
+      await api("POST", "research", { ids: [id] });
+      toast("Research Agent is looking it up. This takes about a minute.");
+      tick(); showLead(id, onChange);
+      waitForResearch(id, () => { if ($("#drawer").classList.contains("open")) showLead(id, onChange); onChange && onChange(); });
+    });
+    if (["queued", "running"].includes(l.research_status)) waitForResearch(id, () => { if ($("#drawer").classList.contains("open")) showLead(id, onChange); });
     $("#editLead", panel).addEventListener("click", () => leadForm(l, () => { showLead(id, onChange); onChange && onChange(); }));
     $$("[data-edit-note]", panel).forEach((b) => b.addEventListener("click", () => {
       const a = l.activities.find((x) => x.id === +b.dataset.editNote);
@@ -1362,7 +1416,8 @@
   // ======================================================================
   // MAP TAB (every dot, row, legend chip and spot on the map does something)
   // ======================================================================
-  const STAGE_COLOR = { discovered: "#64748b", qualified: "#0891b2", demo: "#7c3aed", contacted: "#ea580c", converted: "#4f46e5" };
+  // One color per stage, the same on the map, the badges and the sales board.
+  const STAGE_COLOR = { discovered: "#3b82f6", qualified: "#f59e0b", demo: "#a855f7", contacted: "#ef4444", converted: "#22c55e" };
   state.mapHidden = new Set();
   const MI = 1609.34;
   const where = (l) => [l.category, l.city].filter(Boolean).join(" · ");
@@ -1385,10 +1440,12 @@
           ? `Businesses within <button class="linkish" id="mapRadius">${Math.round(a.radius)} miles</button> of <button class="linkish" id="mapPlace">${esc(a.name)}</button>. Click anything on the map.`
           : `Every business the agents found. <button class="linkish" id="mapPlace">Pick an area</button> to focus on one place.`}</p></div>
         <div class="toolbar">
+          <button class="btn" id="researchAll" title="The Research Agent looks up every business in this area on the web">🔍 Research all</button>
           <button class="btn glow" id="huntArea" title="The Lead Finder searches this area for businesses with no website">🔎 Find leads in this area</button>
           <button class="btn" id="addOnMap" title="Click the map where the business is">＋ Add a lead on the map</button>
         </div>
       </div>
+      <div class="research-bar" id="researchBar" hidden></div>
       <div class="map-banner" id="mapBanner" hidden><span id="mapBannerText"></span><button class="btn small" id="mapBannerCancel">Cancel</button></div>
       <div class="map-layout">
         <div class="card map-card"><div id="leadMap" class="lead-map" role="region" aria-label="Map of leads"></div>
@@ -1401,9 +1458,13 @@
       </div>`;
 
     if (!window.L) { $("#leadMap").innerHTML = `<div class="empty">The map couldn't load.</div>`; return; }
-    const map = L.map("leadMap", { zoomControl: true, scrollWheelZoom: true });
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>',
+    const map = L.map("leadMap", {
+      zoomControl: true, scrollWheelZoom: true, preferCanvas: true,      // canvas dots stay smooth with hundreds of leads
+      zoomSnap: 0.25, zoomDelta: 0.5, wheelPxPerZoomLevel: 90, wheelDebounceTime: 20, inertiaDeceleration: 2500,
+    });
+    L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+      maxZoom: 20, subdomains: "abcd", keepBuffer: 6, updateWhenZooming: false,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions" target="_blank">CARTO</a>',
     }).addTo(map);
     state.maps.push({ setAgents() {}, fire() {}, destroy() { map.remove(); state.mapPreviewRadius = null; } });
     map.on("moveend", () => { state.mapView = { key: viewKey, center: map.getCenter(), zoom: map.getZoom() }; });
@@ -1421,8 +1482,10 @@
           ${l.email ? `<a href="mailto:${esc(l.email)}">✉️ Email</a>` : ""}
           <a href="https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}" target="_blank" rel="noopener">🧭 Directions</a>
         </div>
+        <div class="pop-research ${esc(l.research_status || "")}">${esc(RESEARCH_LABEL[l.research_status] || "Not researched yet")}${leadDetails(l).web_research?.website ? " · ⚠️ may already have a website" : ""}</div>
         <div class="pop-actions">
           <button class="btn small primary" data-act="open">Open lead</button>
+          ${["queued", "running"].includes(l.research_status) ? "" : `<button class="btn small" data-act="research">🔍 ${l.research_status === "done" ? "Research again" : "Research"}</button>`}
           <button class="btn small" data-act="edit">✏️ Edit</button>
           ${l.website_id ? `<a class="btn small" href="/preview/${l.website_id}" target="_blank">Website ↗</a>` : ""}
           <button class="btn small" data-act="move">Move pin</button>
@@ -1459,17 +1522,24 @@
     const saved = state.mapView && state.mapView.key === viewKey ? state.mapView : null;
     const fit = () => {
       if (touched) return;
-      map.invalidateSize();
-      if (saved) map.setView(saved.center, saved.zoom);
-      else if (a) map.fitBounds(L.latLng(a.lat, a.lng).toBounds(a.radius * MI * 2), { padding: [20, 20] });
-      else if (placed.length) map.fitBounds(L.latLngBounds(placed.map((l) => [l.lat, l.lng])), { padding: [30, 30], maxZoom: 13 });
-      else map.setView([39.5, -98.35], 4);
+      map.invalidateSize({ pan: false });
+      const still = { animate: false };
+      if (saved) map.setView(saved.center, saved.zoom, still);
+      else if (a) map.fitBounds(L.latLng(a.lat, a.lng).toBounds(a.radius * MI * 2), { padding: [20, 20], ...still });
+      else if (placed.length) map.fitBounds(L.latLngBounds(placed.map((l) => [l.lat, l.lng])), { padding: [30, 30], maxZoom: 13, ...still });
+      else map.setView([39.5, -98.35], 4, still);
     };
     fit();
     ["mousedown", "wheel", "touchstart", "keydown"].forEach((ev) => $("#leadMap").addEventListener(ev, () => { touched = true; }, { once: true, passive: true }));
-    [50, 300, 1000].forEach((ms) => setTimeout(fit, ms));
+    if (!$("#leadMap").clientHeight) requestAnimationFrame(fit);
     if (window.ResizeObserver) {
-      const ro = new ResizeObserver(() => fit());
+      let w0 = $("#leadMap").clientWidth, h0 = $("#leadMap").clientHeight;
+      const ro = new ResizeObserver(() => {
+        const el = $("#leadMap"); if (!el) return;
+        if (el.clientWidth === w0 && el.clientHeight === h0) return;  // nothing changed: don't move the map
+        const wasEmpty = !w0 || !h0; w0 = el.clientWidth; h0 = el.clientHeight;
+        if (wasEmpty) fit(); else map.invalidateSize({ pan: false });
+      });
       ro.observe($("#leadMap"));
       state.maps.push({ setAgents() {}, fire() {}, destroy() { ro.disconnect(); } });
     }
@@ -1505,6 +1575,11 @@
       const act = b.dataset.act;
       if (act === "open") showLead(l.id, () => route());
       else if (act === "edit") leadForm(l, () => route());
+      else if (act === "research") {
+        await api("POST", "research", { ids: [l.id] });
+        l.research_status = "queued"; map.closePopup(); paintResearch();
+        toast("Research Agent is looking up " + l.business);
+      }
       else if (act === "move") { map.closePopup(); startPlacing({ kind: "lead", id: l.id }); }
       else if (act === "radius") {
         const r = Math.max(1, Math.min(250, Math.round(a.radius) + +b.dataset.d));
@@ -1573,7 +1648,12 @@
           <button class="btn small ghost" data-open="${l.id}" title="Open ${esc(l.business)}">Open ›</button>
         </div>`).join("") : `<div class="empty">Nothing to show here.<br>${a ? `<button class="linkish" id="widen">Make the range bigger</button>` : ""}${state.mapHidden.size ? ` <button class="linkish" id="showAllStages">Show every stage</button>` : ""}</div>`;
       $$("#mapList .map-item").forEach((r) => {
-        const go = () => { const m = markers[r.dataset.lead]; map.setView(m.getLatLng(), Math.max(map.getZoom(), 13)); m.openPopup(); };
+        const go = () => {
+          const m = markers[r.dataset.lead];
+          map.closePopup();
+          map.once("moveend", () => m.openPopup());
+          map.flyTo(m.getLatLng(), Math.max(map.getZoom(), 14), { duration: 0.7 });
+        };
         r.addEventListener("click", (e) => { if (!e.target.closest("[data-open]")) go(); });
         r.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
         r.addEventListener("mouseenter", () => markers[r.dataset.lead].setStyle({ radius: 11, weight: 3 }));
@@ -1603,6 +1683,33 @@
     $("#mapPlace").addEventListener("click", async (e) => { e.stopPropagation(); await loadLocations(); toggleLocPop(true); });
     $("#mapRadius")?.addEventListener("click", async (e) => { e.stopPropagation(); await loadLocations(); toggleLocPop(true); setTimeout(() => $("#locRange")?.focus(), 50); });
     $("#huntArea").addEventListener("click", (e) => findLeads(e.currentTarget));
+
+    // ----- Research Agent progress (checks every few seconds while this page is open) -----
+    let lastDone = null;
+    async function paintResearch() {
+      let r;
+      try { r = await api("GET", "research"); } catch (e) { return; }
+      const bar = $("#researchBar"); if (!bar) return;
+      const left = r.queued + r.running;
+      bar.hidden = !left && !r.last_error;
+      bar.className = "research-bar" + (r.last_error && !left ? " warn" : "");
+      bar.innerHTML = left
+        ? `<span class="spin"></span> Research Agent is looking up <b>${esc(r.current || "the next business")}</b> · ${left} left · ${r.done} done`
+        : r.last_error ? `⚠️ ${esc(r.last_error)}` : "";
+      if (lastDone !== null && r.done > lastDone) {  // something finished: refresh the lead data quietly
+        const fresh = await api("GET", "leads?area=all");
+        fresh.forEach((f) => { if (byId[f.id]) Object.assign(byId[f.id], f); });
+      }
+      lastDone = r.done;
+    }
+    paintResearch();
+    const poll = setInterval(paintResearch, 4000);
+    state.maps.push({ setAgents() {}, fire() {}, destroy() { clearInterval(poll); } });
+    $("#researchAll").addEventListener("click", async (e) => {
+      const r = await api("POST", "research", {});
+      toast(r.queued ? `Research Agent is looking up ${r.queued} businesses, one at a time` : "Everything here is already researched");
+      paintResearch(); tick();
+    });
   }
 
   // ---------- start ----------

@@ -37,6 +37,8 @@ The **Live** button in the top right turns the agent activity simulation on or o
 
 Tell the **Master Agent** (or the Lead Finder) something like *"find leads"*, *"find plumbers in Boulder, CO within 15 miles"* or *"find more"*. The Lead Finder searches OpenStreetMap (free, no account) for local businesses in your area that have **no website listed**, skips chains, and saves each one as a lead with its address, phone, opening hours and why it's a good lead. They appear as pins on the Map, and the Master Agent replies with a list of where they are. The **Find new leads** button on Overview and **🔎 Find leads in this area** on the Map do the same thing. Finding leads doesn't use your Claude Pro limits.
 
+Right after that, the **Research Agent** looks each new business up on the web, one at a time, through Claude Code on your Mac. It checks the owner, phone, email, address, hours, services, reviews and social pages, and warns you if the business already has a website. Everything it finds goes into the lead's **Business info**, and your agents can read all of it when you chat with them (ask about a business by name). This part uses your Claude Pro limits. If you hit the limit, research pauses, and **🔍 Research all** on the Map starts it again later. You can also say "research Canyon Cafe" in chat.
+
 ### Choosing your area (📍 at the top)
 
 The 📍 button at the top of every page sets the area you're working on. Type a city, ZIP code or address, pick a range in miles (5 to 100), and every page then only shows businesses inside that circle. The agents are told which area you picked, too. Switch between saved places any time, change the range with the slider, or pick **All areas** to see everything. Places are looked up with OpenStreetMap's free search (no account needed), and new leads are put on the map from their address automatically.
@@ -85,6 +87,7 @@ If chat says Claude Code isn't signed in, open Terminal, type `claude`, and sign
   - `static/vendor/leaflet/`: the map library ([Leaflet](https://leafletjs.com), BSD-2 license). Map tiles come from OpenStreetMap.
 - `geo.py`: finds places on the map and measures distances.
 - `lead_finder.py`: searches OpenStreetMap for businesses without a website.
+- `agent_ai.py`: agent chat and the Research Agent's web lookups, both through Claude Code.
 - Agents: Master Agent (COO), Lead Finder, Research, Design, Development, Quality Control, Sales, Account Manager and Finance. Right now their activity is simulated; the next step is connecting them to real Claude Code work.
 
 ## Screenshots
