@@ -504,3 +504,4 @@ code { background: var(--bg-2); padding: 1px 6px; border-radius: 6px; font-size:
 .research-bar.warn { background: var(--warn-bg); color: var(--warn); }
 .research-bar .spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .8s linear infinite; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.osm-tiles { filter: saturate(0.75) brightness(1.04); }  /* softer map colors so the dots stand out */
