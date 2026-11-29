@@ -89,6 +89,7 @@ If chat says Claude Code isn't signed in, open Terminal, type `claude`, and sign
   - `static/vendor/leaflet/`: the map library ([Leaflet](https://leafletjs.com), BSD-2 license). Map tiles come from OpenStreetMap.
 - `geo.py`: finds places on the map and measures distances.
 - `lead_finder.py`: searches OpenStreetMap for businesses that need a website.
+- Every lead with an email automatically gets a **demo website** (Design Agent) and a personal **outreach email draft** (Sales Agent), written from why it needs a site. They wait in **Sales**: **Open in Gmail** puts one in your Gmail drafts, and you press Send yourself. The **🪄 Build sites + draft emails** button (or telling the Master Agent "build sites and draft emails") does it for all leads at once. This is free and doesn't use your Claude Pro limits.
 - `site_check.py`: opens a business's own website (free) to see if it's out of date, and reads any email on it.
 - `agent_ai.py`: agent chat and the Research Agent's web lookups, both through Claude Code.
 - Agents: Master Agent (COO), Lead Finder, Research, Design, Development, Quality Control, Sales, Account Manager and Finance. Right now their activity is simulated; the next step is connecting them to real Claude Code work.
