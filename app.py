@@ -35,6 +35,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import agent_ai
+import geo
 import site_builder
 import stripe_client
 
@@ -178,6 +179,14 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     text TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS locations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    radius REAL NOT NULL DEFAULT 25,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -205,8 +214,8 @@ CREATE TABLE IF NOT EXISTS stripe_payments (
 
 # Columns added after the first version. Older databases get them automatically.
 NEW_COLUMNS = {
-    "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT")],
     "agents": [("instructions", "TEXT")],
+    "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT"), ("lat", "REAL"), ("lng", "REAL")],
 }
 
 
@@ -216,6 +225,7 @@ def migrate(conn):
         for name, kind in cols:
             if name not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    place_demo_leads(conn)
     for key, text in agent_ai.DEFAULT_INSTRUCTIONS.items():
         conn.execute("UPDATE agents SET instructions=? WHERE key=? AND (instructions IS NULL OR instructions='')", (text, key))
     conn.commit()
@@ -227,6 +237,7 @@ def connect():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.create_function("dist_mi", 4, geo.miles_between, deterministic=True)
     return conn
 
 
@@ -485,8 +496,62 @@ def init_db(reset=False):
     migrate(conn)
     if fresh:
         seed(conn)
+    place_demo_leads(conn)
+    conn.commit()
+    if fresh:
         print("Created a new database with demo data:", DB_PATH)
     return conn
+
+
+def place_demo_leads(conn):
+    """Give demo leads map coordinates, and make sure there's a demo area to look at."""
+    rnd = random.Random(7)
+    missing = conn.execute("SELECT id, city FROM leads WHERE lat IS NULL AND city IN (%s)" %
+                           ",".join("?" * len(geo.DEMO_TOWNS)), list(geo.DEMO_TOWNS)).fetchall()
+    for r in missing:
+        lat, lng = geo.demo_coords(r["city"], (rnd.uniform(-2.5, 2.5), rnd.uniform(-2.5, 2.5)))
+        conn.execute("UPDATE leads SET lat=?, lng=? WHERE id=?", (lat, lng, r["id"]))
+    if missing and not conn.execute("SELECT 1 FROM locations").fetchone():
+        cur = conn.execute("INSERT INTO locations (name,lat,lng,radius,created_at) VALUES (?,?,?,?,?)",
+                           ("Demo area", geo.DEMO_CENTER[0], geo.DEMO_CENTER[1], 30, now()))
+        conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('active_location',?)", (str(cur.lastrowid),))
+
+
+def active_location(conn):
+    r = conn.execute("SELECT value FROM settings WHERE key='active_location'").fetchone()
+    if not r or not r["value"]:
+        return None
+    loc = conn.execute("SELECT * FROM locations WHERE id=?", (int(r["value"]),)).fetchone()
+    return dict(loc) if loc else None
+
+
+def area_filter(conn, alias="leads"):
+    """SQL to keep only leads inside the chosen area (or everything when 'All areas' is picked)."""
+    loc = active_location(conn)
+    if not loc:
+        return "", []
+    return (f" AND {alias}.lat IS NOT NULL AND dist_mi({alias}.lat,{alias}.lng,?,?) <= ?", [loc["lat"], loc["lng"], loc["radius"]])
+
+
+def geocode_lead_later(lead_id):
+    """Find a new lead on the map in the background (OpenStreetMap allows one lookup a second)."""
+    def work():
+        with db_lock:
+            r = conn.execute("SELECT address, city FROM leads WHERE id=?", (lead_id,)).fetchone()
+        if not r:
+            return
+        for q in [", ".join(x for x in [r["address"], r["city"]] if x), r["city"]]:
+            if not q:
+                continue
+            try:
+                lat, lng, _ = geo.geocode(q)
+            except geo.GeoError:
+                continue
+            with db_lock:
+                conn.execute("UPDATE leads SET lat=?, lng=? WHERE id=?", (lat, lng, lead_id))
+                conn.commit()
+            return
+    threading.Thread(target=work, daemon=True).start()
 
 
 def reset_data(conn, mode):
@@ -503,6 +568,8 @@ def reset_data(conn, mode):
     if mode == "demo":
         conn.execute("DELETE FROM agents")
         seed(conn)
+        place_demo_leads(conn)
+        conn.commit()
     else:
         ts = now()
         conn.execute("UPDATE agents SET status='standby', task=NULL, progress=0, tasks_done=0, updated_at=?", (ts,))
@@ -516,7 +583,8 @@ def reset_data(conn, mode):
 
 def pipeline(conn):
     counts = {s: 0 for s in STAGES}
-    for r in conn.execute("SELECT stage, COUNT(*) c FROM leads GROUP BY stage"):
+    where, args = area_filter(conn)
+    for r in conn.execute("SELECT stage, COUNT(*) c FROM leads WHERE 1=1" + where + " GROUP BY stage", args):
         if r["stage"] in counts:
             counts[r["stage"]] = r["c"]
     # Each stage counts every lead that reached it or went further.
@@ -559,9 +627,11 @@ def finance_summary(conn):
 def summary(conn):
     p = pipeline(conn)
     fin = finance_summary(conn)
-    websites = conn.execute("SELECT COUNT(*) FROM websites").fetchone()[0]
+    where, args = area_filter(conn)
+    websites = conn.execute("SELECT COUNT(*) FROM websites w JOIN leads ON leads.id=w.lead_id WHERE 1=1" + where, args).fetchone()[0] \
+        if where else conn.execute("SELECT COUNT(*) FROM websites").fetchone()[0]
     week_ago = (date.today() - timedelta(days=7)).isoformat()
-    new_leads = conn.execute("SELECT COUNT(*) FROM leads WHERE created_at >= ?", (week_ago,)).fetchone()[0]
+    new_leads = conn.execute("SELECT COUNT(*) FROM leads WHERE created_at >= ?" + where, [week_ago] + args).fetchone()[0]
     pending = conn.execute("SELECT COUNT(*) FROM drafts WHERE status='pending'").fetchone()[0]
     return {
         "kpis": {
@@ -574,6 +644,7 @@ def summary(conn):
             "pending_approvals": pending,
         },
         "pipeline": p,
+        "location": active_location(conn),
         "agents": rows(conn.execute("SELECT * FROM agents")),
         "events": rows(conn.execute("SELECT * FROM agent_events ORDER BY id DESC LIMIT 8")),
     }
@@ -629,7 +700,7 @@ def simulate_step(conn, rnd=random):
 
 LEAD_FIELDS = ["business", "category", "city", "contact_name", "phone", "email", "address",
                "stage", "has_website", "rating", "source", "notes", "monthly_fee",
-               "description", "services", "hours"]
+               "description", "services", "hours", "lat", "lng"]
 SITE_FIELDS = ["lead_id", "name", "template", "color", "tagline", "status", "qa_score"]
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
         ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
@@ -693,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path.rstrip("/") or "/"
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
-            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status")):
+            if path.startswith(("/api/payments", "/api/settings", "/api/chat", "/api/ai-status", "/api/locations")):
                 result = self.payments_api(method, path[5:])
                 if isinstance(result, tuple):
                     self.send_json(*result)
@@ -751,6 +822,75 @@ class Handler(BaseHTTPRequestHandler):
             r = conn.execute("SELECT value FROM settings WHERE key='stripe_secret_key'").fetchone()
         return r["value"] if r else None
 
+    def locations_api(self, method, parts):
+        if method == "GET" and len(parts) == 1:
+            with db_lock:
+                active = active_location(conn)
+                out = rows(conn.execute("SELECT * FROM locations ORDER BY name"))
+                for loc in out:
+                    loc["leads"] = conn.execute("SELECT COUNT(*) FROM leads WHERE lat IS NOT NULL AND dist_mi(lat,lng,?,?) <= ?",
+                                                (loc["lat"], loc["lng"], loc["radius"])).fetchone()[0]
+                total = conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
+            return {"locations": out, "active_id": active["id"] if active else None, "total_leads": total}
+        if method == "POST" and len(parts) == 1:
+            b = self.body()
+            try:
+                radius = max(1, min(250, float(b.get("radius") or 25)))
+            except (TypeError, ValueError):
+                raise ApiError(400, "Radius must be a number of miles")
+            if b.get("lat") is not None and b.get("lng") is not None:
+                lat, lng, name = float(b["lat"]), float(b["lng"]), (b.get("name") or "").strip() or "Map area"
+            else:
+                try:
+                    lat, lng, name = geo.geocode(b.get("query"))
+                except geo.GeoError as e:
+                    raise ApiError(400, str(e))
+                name = (b.get("name") or "").strip() or name
+            with db_lock:
+                same = conn.execute("SELECT id FROM locations WHERE name=? AND abs(lat-?)<0.01 AND abs(lng-?)<0.01",
+                                    (name[:80], lat, lng)).fetchone()
+                if same:  # already saved: just switch to it with the new range
+                    conn.execute("UPDATE locations SET radius=? WHERE id=?", (radius, same["id"]))
+                    conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('active_location',?)", (str(same["id"]),))
+                    conn.commit()
+                    return dict(conn.execute("SELECT * FROM locations WHERE id=?", (same["id"],)).fetchone())
+                cur = conn.execute("INSERT INTO locations (name,lat,lng,radius,created_at) VALUES (?,?,?,?,?)",
+                                   (name[:80], lat, lng, radius, now()))
+                conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('active_location',?)", (str(cur.lastrowid),))
+                conn.commit()
+                return dict(conn.execute("SELECT * FROM locations WHERE id=?", (cur.lastrowid,)).fetchone()), 201
+        if method == "POST" and parts[1:] == ["activate"]:
+            lid = self.body().get("id")
+            with db_lock:
+                if lid and not conn.execute("SELECT 1 FROM locations WHERE id=?", (lid,)).fetchone():
+                    raise ApiError(404, "Location not found")
+                conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('active_location',?)", (str(lid) if lid else "",))
+                conn.commit()
+            return {"ok": True}
+        if len(parts) == 2 and parts[1].isdigit():
+            lid = int(parts[1])
+            if method == "PUT":
+                b = self.body()
+                with db_lock:
+                    old = conn.execute("SELECT * FROM locations WHERE id=?", (lid,)).fetchone()
+                    if not old:
+                        raise ApiError(404, "Location not found")
+                    radius = max(1, min(250, float(b.get("radius", old["radius"]))))
+                    conn.execute("UPDATE locations SET name=?, lat=?, lng=?, radius=? WHERE id=?",
+                                 ((b.get("name") or old["name"]).strip()[:80], float(b.get("lat", old["lat"])),
+                                  float(b.get("lng", old["lng"])), radius, lid))
+                    conn.commit()
+                return {"ok": True}
+            if method == "DELETE":
+                with db_lock:
+                    conn.execute("DELETE FROM locations WHERE id=?", (lid,))
+                    r = conn.execute("SELECT value FROM settings WHERE key='active_location'").fetchone()
+                    if r and r["value"] == str(lid):
+                        conn.execute("UPDATE settings SET value='' WHERE key='active_location'")
+                    conn.commit()
+                return {"ok": True}
+        raise ApiError(404, "Not found")
+
     def snapshot(self, key):
         """A compact picture of the business that the agent can read before answering."""
         with db_lock:
@@ -758,6 +898,7 @@ class Handler(BaseHTTPRequestHandler):
             fin = finance_summary(conn)
             snap = {
                 "today": date.today().isoformat(),
+                "search_area": (lambda l: f"{l['name']} within {l['radius']:.0f} miles" if l else "all areas")(active_location(conn)),
                 "numbers": s["kpis"],
                 "pipeline": {p["label"]: p["count"] for p in s["pipeline"]},
                 "money_this_month": {"revenue": fin["this_month"]["income"], "expenses": fin["this_month"]["expense"],
@@ -779,6 +920,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def payments_api(self, method, path):
         parts = path.strip("/").split("/")
+        if parts[0] == "locations":
+            return self.locations_api(method, parts)
         if parts[0] == "ai-status" and method == "GET":
             return {"claude_path": self.claude_path()}
         if parts[0] == "chat" and len(parts) == 2:
@@ -970,9 +1113,19 @@ class Handler(BaseHTTPRequestHandler):
 
         if res == "leads":
             if method == "GET" and ident is None:
-                sql, args = "SELECT l.*, (SELECT id FROM websites w WHERE w.lead_id=l.id LIMIT 1) website_id FROM leads l WHERE 1=1", []
+                loc = active_location(conn)
+                sql = "SELECT l.*, (SELECT id FROM websites w WHERE w.lead_id=l.id LIMIT 1) website_id"
+                args = []
+                if loc:
+                    sql += ", dist_mi(l.lat,l.lng,?,?) distance"
+                    args += [loc["lat"], loc["lng"]]
+                sql += " FROM leads l WHERE 1=1"
+                if loc and q.get("area") != "all":
+                    where, wargs = area_filter(conn, "l")
+                    sql += where
+                    args += wargs
                 if q.get("stage"):
-                    sql += " AND stage=?"
+                    sql += " AND l.stage=?"
                     args.append(q["stage"])
                 if q.get("q"):
                     sql += " AND (business LIKE ? OR city LIKE ? OR category LIKE ? OR contact_name LIKE ?)"
@@ -1003,6 +1156,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
                              (cur.lastrowid, "note", "You added this lead.", ts))
                 conn.commit()
+                if b.get("lat") is None and (b.get("address") or b.get("city")):
+                    geocode_lead_later(cur.lastrowid)
                 return dict(conn.execute("SELECT * FROM leads WHERE id=?", (cur.lastrowid,)).fetchone()), 201
             if method == "PUT" and ident:
                 b = self.body()
@@ -1016,6 +1171,8 @@ class Handler(BaseHTTPRequestHandler):
                     ts = now()
                     conn.execute(f"UPDATE leads SET {','.join(c + '=?' for c in cols)}, updated_at=? WHERE id=?",
                                  [b[c] for c in cols] + [ts, ident])
+                    if any(k in b and (b[k] or "") != (old[k] or "") for k in ("address", "city")) and "lat" not in b:
+                        geocode_lead_later(ident)
                     if "stage" in b and b["stage"] != old["stage"]:
                         conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
                                      (ident, "stage", f"Moved from {STAGE_LABELS[old['stage']]} to {STAGE_LABELS[b['stage']]}.", ts))
@@ -1039,9 +1196,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if res == "websites":
             if method == "GET" and ident is None:
+                where, args = area_filter(conn, "l")
                 return rows(conn.execute(
                     "SELECT w.*, l.business, l.category, l.city, l.stage FROM websites w "
-                    "LEFT JOIN leads l ON l.id=w.lead_id ORDER BY w.updated_at DESC"))
+                    "LEFT JOIN leads l ON l.id=w.lead_id WHERE 1=1" + where + " ORDER BY w.updated_at DESC", args))
             if method == "POST" and ident is None:
                 b = self.body()
                 lead = conn.execute("SELECT * FROM leads WHERE id=?", (b.get("lead_id"),)).fetchone() if b.get("lead_id") else None

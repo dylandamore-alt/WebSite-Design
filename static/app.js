@@ -76,7 +76,7 @@
   }
 
   // ---------- router ----------
-  const routes = { overview: renderOverview, leads: renderLeads, websites: renderWebsites, sales: renderSales, agents: renderAgents, finances: renderFinances };
+  const routes = { overview: renderOverview, leads: renderLeads, websites: renderWebsites, map: renderMap, sales: renderSales, agents: renderAgents, finances: renderFinances };
   async function route() {
     const tab = (location.hash.replace("#", "") || "overview").split("?")[0];
     const agentKey = tab.startsWith("agent/") ? tab.slice(6) : null;
@@ -242,7 +242,7 @@
 
     view.innerHTML = `
       <div class="page-head">
-        <div><h1>${hello}, Dylan</h1><p>Here's what your agency is doing today, ${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}. Click any number to open and edit it.</p></div>
+        <div><h1>${hello}, Dylan</h1><p>Here's what your agency is doing today, ${new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}. Click any number to open and edit it.${areaNote()}</p></div>
         <div class="toolbar">
           ${k.pending_approvals ? `<a class="btn" href="#sales">Review approvals <span class="badge pending">${k.pending_approvals}</span></a>` : ""}
           <button class="btn glow" id="findLeads">Find new leads</button>
@@ -323,7 +323,7 @@
 
     view.innerHTML = `
       <div class="page-head">
-        <div><h1>Leads</h1><p>Your CRM: every business the agents found, and where it stands.</p></div>
+        <div><h1>Leads</h1><p>Your CRM: every business the agents found, and where it stands.${areaNote()}</p></div>
         <button class="btn primary" id="addLead">+ Add lead</button>
       </div>
       <div class="card">
@@ -346,7 +346,7 @@
       $("#leadRows").innerHTML = list.length ? list.map((l) => `
         <tr class="clickable" data-id="${l.id}">
           <td><div class="strong">${esc(l.business)}</div><div class="sub">${esc(l.category)}</div></td>
-          <td class="hide-sm">${esc(l.city)}</td>
+          <td class="hide-sm">${esc(l.city)}${l.distance != null ? `<div class="sub">${miles(l.distance)} away</div>` : ""}</td>
           <td class="hide-sm"><div>${esc(l.contact_name)}</div><div class="sub">${esc(l.phone)}</div></td>
           <td>${badge(l.stage, STAGE_LABEL[l.stage])}</td>
           <td class="hide-sm">${l.rating ? "★ " + l.rating : "–"}</td>
@@ -490,7 +490,7 @@
     const sites = await api("GET", "websites");
     view.innerHTML = `
       <div class="page-head">
-        <div><h1>Websites</h1><p>Demo sites for your leads. They run only on this Mac until you publish them.</p></div>
+        <div><h1>Websites</h1><p>Demo sites for your leads. They run only on this Mac until you publish them.${areaNote()}</p></div>
         <button class="btn primary" id="newSite">+ New website</button>
       </div>
       <div class="grid sites">
@@ -1193,7 +1193,7 @@
 
       <section class="set-block danger-zone">
         <h3>🧹 Start fresh</h3>
-        <p class="muted">Clear all leads, websites, emails, money and agent history so every number is 0. Your Stripe connection stays. A backup copy is saved first, just in case.</p>
+        <p class="muted">Clear all leads, websites, emails, money and agent history so every number is 0. Your Stripe connection and saved places stay. A backup copy is saved first, just in case.</p>
         <div class="toolbar"><input class="input" id="resetWord" placeholder='Type RESET to confirm' style="width:180px">
           <button class="btn danger" id="resetEmpty">Reset everything to 0</button>
           <button class="btn" id="resetDemo">Bring back the demo data</button></div>
@@ -1222,6 +1222,200 @@
   }
   $("#settingsBtn").addEventListener("click", () => openSettings());
 
+
+  // ======================================================================
+  // LOCATIONS (the area you're searching) — picker at the top of every page
+  // ======================================================================
+  const miles = (d) => (d < 10 ? d.toFixed(1) : Math.round(d)) + " mi";
+  state.loc = { locations: [], active_id: null, total_leads: 0 };
+  const activeLoc = () => state.loc.locations.find((l) => l.id === state.loc.active_id) || null;
+  function areaNote() {
+    const a = activeLoc();
+    return a ? ` <span class="area-note">📍 Showing ${esc(a.name)}, within ${Math.round(a.radius)} mi. <a href="#" data-all-areas>Show all areas</a></span>` : "";
+  }
+  document.addEventListener("click", async (e) => {
+    const a = e.target.closest("[data-all-areas]");
+    if (!a) return;
+    e.preventDefault();
+    await switchLocation(null);
+  });
+
+  async function loadLocations() {
+    try { state.loc = await api("GET", "locations"); } catch (e) { /* keep the old list */ }
+    const a = activeLoc();
+    $("#locLabel").textContent = a ? `${a.name} · ${Math.round(a.radius)} mi` : "All areas";
+    return state.loc;
+  }
+  async function switchLocation(id) {
+    await api("POST", "locations/activate", { id });
+    await loadLocations();
+    toggleLocPop(false);
+    route();
+  }
+
+  function paintLocPop() {
+    const pop = $("#locPop");
+    const a = activeLoc();
+    pop.innerHTML = `
+      <div class="loc-head"><b>Search area</b><span class="muted">Pages only show businesses inside it</span></div>
+      <div class="loc-list">
+        <button class="loc-row all ${!a ? "on" : ""}" data-loc=""><span class="dot"></span><span class="nm">All areas</span><span class="ct">${num(state.loc.total_leads)} leads</span></button>
+        ${state.loc.locations.map((l) => `
+          <div class="loc-row ${a && a.id === l.id ? "on" : ""}" data-loc="${l.id}" role="button" tabindex="0">
+            <span class="dot"></span><span class="nm">${esc(l.name)}<small>${Math.round(l.radius)} mi radius</small></span>
+            <span class="ct">${num(l.leads)} leads</span>
+            <button class="x" data-loc-del="${l.id}" title="Remove ${esc(l.name)}" aria-label="Remove ${esc(l.name)}">✕</button>
+          </div>`).join("")}
+      </div>
+      ${a ? `<div class="loc-radius"><label for="locRange">Range around ${esc(a.name)}</label>
+        <div class="range-row"><input type="range" id="locRange" min="1" max="100" step="1" value="${Math.min(100, Math.round(a.radius))}"><b id="locRangeVal">${Math.round(a.radius)} mi</b></div></div>` : ""}
+      <form class="loc-add" id="locAdd">
+        <label for="locQuery">Add a place</label>
+        <div class="toolbar"><input class="input" id="locQuery" placeholder="City, ZIP or address" autocomplete="off">
+          <select class="input" id="locNewRadius" aria-label="Range">${[5, 10, 25, 50, 100].map((r) => `<option value="${r}" ${r === 25 ? "selected" : ""}>${r} mi</option>`).join("")}</select>
+          <button class="btn primary small">Add</button></div>
+      </form>
+      <a class="loc-maplink" href="#map">🗺️ Open the map</a>`;
+
+    $$(".loc-row", pop).forEach((r) => {
+      const go = (e) => { if (e.target.closest("[data-loc-del]")) return; switchLocation(r.dataset.loc ? +r.dataset.loc : null); };
+      r.addEventListener("click", go);
+      r.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(e); } });
+    });
+    $$("[data-loc-del]", pop).forEach((b) => b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "Remove?"; b.classList.add("armed"); setTimeout(() => { if (b.isConnected) { b.dataset.armed = ""; b.textContent = "✕"; b.classList.remove("armed"); } }, 3000); return; }
+      await api("DELETE", "locations/" + b.dataset.locDel);
+      toast("Place removed");
+      await loadLocations(); paintLocPop(); route();
+    }));
+    const range = $("#locRange", pop);
+    if (range) {
+      range.addEventListener("input", () => { $("#locRangeVal").textContent = range.value + " mi"; state.mapPreviewRadius?.(+range.value); });
+      range.addEventListener("change", async () => {
+        await api("PUT", "locations/" + a.id, { radius: +range.value });
+        await loadLocations(); paintLocPop(); route();
+      });
+    }
+    $("#locAdd", pop).addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const query = $("#locQuery", pop).value.trim();
+      if (!query) { $("#locQuery", pop).focus(); return; }
+      const btn = $("button", e.target); btn.disabled = true; btn.textContent = "Finding…";
+      try {
+        const loc = await api("POST", "locations", { query, radius: +$("#locNewRadius", pop).value });
+        toast("Now searching " + loc.name);
+        await loadLocations(); toggleLocPop(false); route();
+      } catch (err) { toast(err.message); btn.disabled = false; btn.textContent = "Add"; }
+    });
+  }
+
+  function toggleLocPop(open) {
+    const pop = $("#locPop"), btn = $("#locBtn");
+    const show = open ?? pop.hidden;
+    if (show) paintLocPop();
+    pop.style.top = show && innerWidth <= 760 ? (btn.getBoundingClientRect().bottom - $(".topbar").getBoundingClientRect().top + 8) + "px" : "";
+    pop.hidden = !show;
+    btn.setAttribute("aria-expanded", String(show));
+    if (show && !state.loc.locations.length) setTimeout(() => $("#locQuery")?.focus(), 50);
+  }
+  $("#locBtn").addEventListener("click", async (e) => { e.stopPropagation(); if ($("#locPop").hidden) await loadLocations(); toggleLocPop(); });
+  document.addEventListener("click", (e) => { if (!$("#locPop").hidden && !e.target.closest("#locWrap")) toggleLocPop(false); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#locPop").hidden) toggleLocPop(false); });
+  window.addEventListener("hashchange", () => toggleLocPop(false));
+
+  // ======================================================================
+  // MAP TAB
+  // ======================================================================
+  const STAGE_COLOR = { discovered: "#64748b", qualified: "#0891b2", demo: "#7c3aed", contacted: "#ea580c", converted: "#4f46e5" };
+  async function renderMap(view) {
+    await loadLocations();
+    const a = activeLoc();
+    const leads = await api("GET", "leads?area=all");
+    const placed = leads.filter((l) => l.lat != null && l.lng != null);
+    const inRange = a ? placed.filter((l) => l.distance != null && l.distance <= a.radius).sort((x, y) => x.distance - y.distance) : placed;
+    const unplaced = leads.length - placed.length;
+
+    view.innerHTML = `
+      <div class="page-head">
+        <div><h1>Map</h1><p>${a ? `Businesses within <b>${Math.round(a.radius)} miles</b> of <b>${esc(a.name)}</b>.` : "Every business the agents found. Pick a place at the top to focus on one area."}</p></div>
+        <div class="toolbar"><button class="btn" id="useArea" title="Save the middle of the map as a place">📍 Search this map area</button></div>
+      </div>
+      <div class="map-layout">
+        <div class="card map-card"><div id="leadMap" class="lead-map" role="region" aria-label="Map of leads"></div>
+          <div class="map-legend">${STAGES.map(([k, l]) => `<span><i style="background:${STAGE_COLOR[k]}"></i>${l}</span>`).join("")}${unplaced ? `<span class="muted">${unplaced} not on the map yet (no address)</span>` : ""}</div>
+        </div>
+        <div class="card map-side">
+          <div class="card-head"><h3>${a ? "In range" : "All leads"} <span class="muted">(${inRange.length})</span></h3></div>
+          <div class="map-list" id="mapList">${inRange.length ? inRange.map((l) => `
+            <button class="map-item" data-lead="${l.id}">
+              <i style="background:${STAGE_COLOR[l.stage] || "#64748b"}"></i>
+              <span class="nm"><b>${esc(l.business)}</b><small>${esc([l.category, l.city].filter(Boolean).join(" · "))}</small></span>
+              <span class="ds">${l.distance != null && a ? miles(l.distance) : STAGE_LABEL[l.stage] || ""}</span>
+            </button>`).join("") : `<div class="empty">No businesses in this area yet.<br>Try a bigger range at the top, or add leads here.</div>`}</div>
+        </div>
+      </div>`;
+
+    if (!window.L) { $("#leadMap").innerHTML = `<div class="empty">The map couldn't load.</div>`; return; }
+    const map = L.map("leadMap", { zoomControl: true, scrollWheelZoom: true });
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>',
+    }).addTo(map);
+    state.maps.push({ setAgents() {}, fire() {}, destroy() { map.remove(); state.mapPreviewRadius = null; } });
+
+    const markers = {};
+    placed.forEach((l) => {
+      const out = a && !(l.distance <= a.radius);
+      const m = L.circleMarker([l.lat, l.lng], {
+        radius: out ? 5 : 8, weight: 2, color: "#fff", fillColor: STAGE_COLOR[l.stage] || "#64748b", fillOpacity: out ? 0.35 : 0.95,
+      }).addTo(map);
+      m.bindPopup(`<div class="map-pop"><b>${esc(l.business)}</b><div>${esc([l.category, l.city].filter(Boolean).join(" · "))}</div>
+        <div>${badge(l.stage, STAGE_LABEL[l.stage])}${l.distance != null && a ? ` <span class="muted">${miles(l.distance)} away</span>` : ""}</div>
+        <button class="btn small primary" data-open-lead="${l.id}">Open lead</button></div>`);
+      markers[l.id] = m;
+    });
+    map.on("popupopen", (e) => {
+      const b = e.popup.getElement().querySelector("[data-open-lead]");
+      b && b.addEventListener("click", () => showLead(+b.dataset.openLead, () => route()));
+    });
+
+    let circle = null;
+    if (a) {
+      circle = L.circle([a.lat, a.lng], { radius: a.radius * 1609.34, color: "#6366f1", weight: 2, fillColor: "#6366f1", fillOpacity: 0.07, dashArray: "6 6" }).addTo(map);
+      L.marker([a.lat, a.lng], { title: a.name, icon: L.divIcon({ className: "", html: '<div class="map-center"></div>', iconSize: [18, 18], iconAnchor: [9, 9] }) }).addTo(map);
+      map.fitBounds(L.latLng(a.lat, a.lng).toBounds(a.radius * 1609.34 * 2), { padding: [20, 20] });
+      state.mapPreviewRadius = (mi) => circle.setRadius(mi * 1609.34);
+    } else if (placed.length) {
+      map.fitBounds(L.latLngBounds(placed.map((l) => [l.lat, l.lng])), { padding: [30, 30], maxZoom: 13 });
+    } else {
+      map.setView([39.5, -98.35], 4);
+    }
+    setTimeout(() => map.invalidateSize(), 50);
+
+    $$(".map-item").forEach((b) => {
+      b.addEventListener("click", () => { const m = markers[b.dataset.lead]; if (m) { map.setView(m.getLatLng(), Math.max(map.getZoom(), 12)); m.openPopup(); } });
+      b.addEventListener("dblclick", () => showLead(+b.dataset.lead, () => route()));
+    });
+
+    $("#useArea").addEventListener("click", () => {
+      const c = map.getCenter(), b = map.getBounds();
+      const r = Math.max(1, Math.round(map.distance(c, [b.getNorth(), c.lng]) / 1609.34));
+      formModal({
+        title: "Search this map area",
+        fields: [
+          { name: "name", label: "Name for this place", value: "Map area", required: true },
+          { name: "radius", label: "Range (miles)", type: "number", value: Math.min(100, r) },
+        ],
+        submit: "Save and switch",
+        onSubmit: async (d) => {
+          await api("POST", "locations", { lat: c.lat, lng: c.lng, name: d.name, radius: +d.radius || r });
+          toast("Now searching " + d.name);
+          await loadLocations(); route();
+        },
+      });
+    });
+  }
+
   // ---------- start ----------
-  route();
+  loadLocations().finally(route);
 })();
