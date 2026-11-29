@@ -1,4 +1,4 @@
-# Agency Command Center
+# WebTheory Command Center
 
 A local dashboard for running an AI web-design agency. It runs on your Mac, keeps everything in one small database file, and uses no paid services.
 

@@ -1,4 +1,4 @@
-/* Agency Command Center: the dashboard in your browser.
+/* WebTheory Command Center: the dashboard in your browser.
    Talks to app.py through small JSON requests (/api/...). */
 (function () {
   "use strict";
