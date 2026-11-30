@@ -494,3 +494,40 @@ body:has(.claim) footer{{padding-bottom:110px}} body:has(.claim) .fab{{bottom:96
 }})();
 </script>
 </body></html>"""
+
+
+def demo_extras(name, site_id, offer=None):
+    """Added to a website the Design Agent built: the "Claim this website" bar and a working contact form."""
+    e = lambda v: escape(str(v or ""))
+    bar = ""
+    if offer:
+        price = f"${offer['setup']:,.0f} setup + ${offer['monthly']:,.0f}/month"
+        btn = (f'<a class="wt-btn" href="{e(offer["url"])}" target="_blank" rel="noopener">Claim this website</a>' if offer.get("url")
+               else '<span class="wt-btn">Reply to our email to claim it</span>')
+        bar = (f'<div class="wt-claim" role="region" aria-label="About this demo"><span>A free demo made for <b>{e(name)}</b> by '
+               f'{e(offer.get("agency") or "WebTheory")}. Make it yours: <b>{price}</b>, hosting, updates and support included.</span>{btn}</div>')
+    return f"""
+<style>
+.wt-claim{{position:fixed;left:12px;right:12px;bottom:12px;z-index:2147483000;display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  background:#111418;color:#f4f4f2;padding:12px 16px;border-radius:14px;box-shadow:0 10px 28px rgba(0,0,0,.28);font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}}
+.wt-claim b{{color:#fff}}
+.wt-btn{{background:#f4f4f2;color:#111418;text-decoration:none;font-weight:700;padding:10px 18px;border-radius:999px;white-space:nowrap}}
+.wt-sent{{margin-top:10px;font-weight:600}}
+body{{padding-bottom:96px}}
+</style>
+{bar}
+<script>
+(function(){{
+  document.querySelectorAll('form[data-contact]').forEach(function(f){{
+    f.addEventListener('submit', function(ev){{
+      ev.preventDefault();
+      var data = Object.fromEntries(new FormData(f)); data.website_id = {int(site_id)};
+      fetch('/api/inquiries', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body: JSON.stringify(data)}})
+        .then(function(r){{ if(!r.ok) throw 0; f.reset(); var n=document.createElement('p'); n.className='wt-sent'; n.setAttribute('role','status');
+          n.textContent='Thanks! Your message was sent. We will be in touch soon.'; f.appendChild(n); }})
+        .catch(function(){{ alert('Sorry, the message could not be sent. Please call instead.'); }});
+    }});
+  }});
+}})();
+</script>
+"""
