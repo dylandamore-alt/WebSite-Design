@@ -561,6 +561,10 @@
   // ======================================================================
   const DESIGN_LABEL = { queued: "⏳ Waiting for the Design Agent", running: "✨ Design Agent is tailoring it…", done: "✨ Tailored to this business",
     failed: "⚠️ Tailoring didn't work last time", paused: "⏸ Tailoring paused (Claude Pro limit)" };
+  const designFlags = (s) => {
+    let n = null; try { n = JSON.parse(s.design_check || "{}").findings?.length ?? null; } catch (e) { /* no check yet */ }
+    return "✨ Designed with Impeccable" + (n === null ? "" : n === 0 ? " · design check passed" : ` · ${n} design flag${n === 1 ? "" : "s"} to look at`);
+  };
   async function renderWebsites(view) {
     const sites = await api("GET", "websites");
     view.innerHTML = `
@@ -577,13 +581,13 @@
             </a>
             <div class="site-body">
               <div class="row"><div><div style="font-weight:600">${esc(s.name)}</div><div class="muted" style="font-size:12px">${esc(s.category || "")} · ${esc(s.city || "")}</div></div>${badge(s.status, SITE_STATUS[s.status] || s.status)}</div>
-              <div class="row muted" style="font-size:12px"><span><span class="swatch" style="background:${esc(s.color)}"></span> ${esc(s.template)} template</span><span>${s.qa_score ? "QA score " + s.qa_score : "Not tested yet"}</span></div>
-              <div class="design-st ${esc(s.design_status || "")}">${esc(DESIGN_LABEL[s.design_status] || (s.content ? DESIGN_LABEL.done : "Standard template"))}</div>
+              <div class="row muted" style="font-size:12px"><span>${s.built_dir ? "Custom design" : `<span class="swatch" style="background:${esc(s.color)}"></span> ${esc(s.template)} template`}</span><span>${s.qa_score ? "QA score " + s.qa_score : "Not tested yet"}</span></div>
+              <div class="design-st ${esc(s.design_status || "")}">${esc(s.built_dir && s.design_status === "done" ? designFlags(s) : DESIGN_LABEL[s.design_status] || (s.content ? DESIGN_LABEL.done : "Standard template"))}</div>
               <div class="toolbar">
                 <a class="btn small" href="/preview/${s.id}" target="_blank">Preview ↗</a>
                 ${editBtn("data-edit-site", s.id)}
                 ${s.status === "draft" || s.status === "in_review" ? `<button class="btn small" data-qa="${s.id}">Run QA</button>` : ""}
-                ${s.lead_id && !["queued", "running"].includes(s.design_status) ? `<button class="btn small" data-tailor="${s.id}">✨ ${s.content ? "Tailor again" : "Tailor to this business"}</button>` : ""}
+                ${s.lead_id && !["queued", "running"].includes(s.design_status) ? `<button class="btn small" data-tailor="${s.id}">✨ ${s.built_dir ? "Redesign" : "Design it for this business"}</button>` : ""}
                 <span style="margin-left:auto">${delBtn("data-del-site", s.id)}</span>
               </div>
             </div>
@@ -593,7 +597,7 @@
     const COLORS = ["#6366f1", "#0ea5e9", "#14b8a6", "#ec4899", "#f97316", "#22c55e", "#8b5cf6", "#ef4444"];
     $$("[data-tailor]", view).forEach((b) => b.addEventListener("click", async () => {
       await api("POST", "design", { ids: [+b.dataset.tailor] });
-      toast("The Design Agent is tailoring it. This uses your Claude Pro limits and takes a minute or two."); route();
+      toast("The Design Agent is designing it with Impeccable. This uses your Claude Pro limits and can take 10 to 20 minutes."); route();
     }));
     $$("[data-edit-site]", view).forEach((b) => b.addEventListener("click", () => {
       const s = sites.find((x) => x.id === +b.dataset.editSite);
@@ -1564,7 +1568,7 @@
     // ----- the search area -----
     let circle = null, pin = null;
     if (a) {
-      circle = L.circle([a.lat, a.lng], { radius: a.radius * MI, color: "#6366f1", weight: 2, fillColor: "#6366f1", fillOpacity: 0.07, dashArray: "6 6" }).addTo(map);
+      circle = L.circle([a.lat, a.lng], { radius: a.radius * MI, color: "#2848c8", weight: 2, fillColor: "#2848c8", fillOpacity: 0.07, dashArray: "6 6" }).addTo(map);
       pin = L.marker([a.lat, a.lng], { draggable: true, title: a.name + " (drag to move the area)", icon: L.divIcon({ className: "", html: '<div class="map-center"></div>', iconSize: [18, 18], iconAnchor: [9, 9] }) }).addTo(map);
       pin.bindTooltip("Drag to move your search area", { direction: "top", offset: [0, -10] });
       pin.on("drag", (e) => circle.setLatLng(e.target.getLatLng()));

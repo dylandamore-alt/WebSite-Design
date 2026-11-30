@@ -292,3 +292,174 @@ def design_site(claude_path, lead, details, workdir, timeout=300):
     except json.JSONDecodeError:
         raise AIError("The Design Agent's answer couldn't be read.")
     return found if isinstance(found, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# Design Agent, full build: designs and codes a one-page website for one business
+# with the Impeccable design skill (https://github.com/pbakaus/impeccable).
+# ---------------------------------------------------------------------------
+BUILD_PROMPT = """You are the Design Agent for WebTheory, a small web-design agency. Design and build a
+one-page website for the local business below, as a free demo we will show its owner.
+
+Use the impeccable skill for all design work: invoke /impeccable and follow it (Setup, new-work,
+craft-floor, then its detector). This is a Persuade surface (a local business website that should turn
+visitors into calls, visits and bookings). The brief is in PRODUCT.md and facts.json in this folder.
+There is no one to ask questions: infer from the brief and the business's own pages.
+
+Business: {business}
+Type: {category}
+Town: {city}
+Their current website or page: {website}
+Other pages about them: {links}
+
+Steps:
+1. Read facts.json. Open their current website/pages above (WebFetch) and search the web if useful, to learn
+   what they really sell or do, their menu, treatments or services, prices if shown, their story, their
+   colors/logo, real photos on their own site, and real customer reviews.
+2. Build the page with impeccable. Make it look made for THIS business and its trade, never a template.
+3. Run the detector and fix what it finds:  .claude/skills/impeccable/scripts/impeccable detect site/index.html
+   (run impeccable commands exactly as `.claude/skills/impeccable/scripts/impeccable <verb> ...`).
+
+Hard rules:
+- Write everything into the site/ folder only. The page is site/index.html. Put fonts in site/fonts/
+  (use `.claude/skills/impeccable/scripts/impeccable font-fetch "<Family>" --out site/fonts`) and refer to them
+  with relative paths like fonts/x.woff2. Other files you make (SVG art) also go in site/ with relative paths.
+- One page, plain HTML and CSS. Small inline JS is fine. No frameworks, no build step, no external scripts.
+- Images: only real photos from the business's own website or social pages (link to their URL), or SVG you draw.
+  No stock photos, no AI-made photos of their staff, products or premises.
+- Never invent facts: no made-up reviews, ratings, awards, years in business, prices, staff names or claims.
+  Use only what you found. If you don't know something, leave it out.
+- Include: click-to-call phone link{phone_note}, address with a map/directions link, opening hours if known,
+  their email if known, and a contact form written exactly as <form data-contact> with inputs named
+  name, email, phone and message, and a submit button. (Our server makes the form work.)
+- It must work well on phones. Keep the bottom 90px of the screen free of fixed elements
+  (we add a "claim this website" bar there).
+- Don't add any "made by" credit or agency branding.
+
+3D (optional): only if a live 3D element would truly help THIS business (for example a signature product
+or object), and only if the blender-to-web skill is installed and the `blender` command exists, you may follow
+that skill's workflow for one 3D hero. Do not copy that skill's reference project code or assets into the site
+(their reuse rights are reserved): build your own. Always ship a still-image fallback and keep the page fast on phones.
+Most local business sites should not have 3D; skip it when in doubt.
+
+When the page is finished and the detector is clean (or only has findings you chose to keep, with a reason),
+answer with ONLY one JSON object:
+{{"headline": str, "offer_title": str (what the main offer section is called), "look": str (one sentence on the
+ visual direction you chose and why it fits them), "real_reviews": int, "detector_findings_left": int,
+ "sources": [str]}}
+"""
+
+BUSINESS_PRODUCT_MD = """# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+web
+
+## Users
+People in and around {city} looking for a {category_l}: mostly on their phones, often searching right before they call, book or visit. Secondary: the owner of {business}, who will see this as a free demo of a new website and decide whether to buy it.
+
+## Product Purpose
+The website for {business}, a {category_l} in {city}. Success is visitors calling, visiting, booking or sending a message, and the owner recognising their own business in it.
+
+## Positioning
+Only what is true of {business} from its own pages and listings (see facts.json): its real offer, place and voice.
+
+## Operating Context
+A one-page website opened mostly on phones. Calls, directions and the contact form are the main actions.
+
+## Capabilities and Constraints
+Single static page in site/index.html. Plain HTML and CSS, optional small inline JS, no frameworks. Fonts self-hosted in site/fonts. Contact form must be <form data-contact> with fields name, email, phone, message. Keep the bottom 90px free of fixed elements.
+
+## Brand Commitments
+Use the business's own name, logo colors and voice where they exist on its own pages. Nothing else is pinned.
+
+## Evidence on Hand
+Facts gathered so far are in facts.json. Real photos may only come from the business's own website or social pages. There are no testimonials unless real reviews were found online: never invent reviews, ratings, awards, years in business, prices or staff.
+
+## Product Principles
+1. Make it look made for this one business, never a template.
+2. The phone number and the way to visit are never more than a tap away.
+3. Truth over polish: leave out what isn't known.
+
+## Accessibility & Inclusion
+WCAG AA contrast. Large tap targets. Works on small phones.
+"""
+
+
+def build_site(claude_path, lead, details, workdir, skill_dir, timeout=1500):
+    """Have Claude Code design and code a website for one business with the Impeccable skill.
+    Writes workdir/site/index.html and returns the agent's JSON summary."""
+    if not claude_path:
+        raise AIError("Claude Code isn't installed on this Mac yet, so the Design Agent can't build websites.")
+    wd = Path(workdir)
+    (wd / "site").mkdir(parents=True, exist_ok=True)
+    skills = wd / ".claude" / "skills"
+    skills.mkdir(parents=True, exist_ok=True)
+    link = skills / "impeccable"
+    if not link.exists():
+        try:
+            link.symlink_to(Path(skill_dir).resolve(), target_is_directory=True)
+        except OSError:
+            import shutil as _sh
+            _sh.copytree(skill_dir, link)
+    w = details.get("web_research") or {}
+    facts = {k: lead.get(k) for k in ("business", "category", "city", "address", "phone", "email", "contact_name",
+                                       "description", "services", "hours", "rating") if lead.get(k)}
+    for k in ("owner", "review_summary", "review_count", "year_founded", "facebook", "instagram", "yelp", "google_maps", "website"):
+        if w.get(k):
+            facts[k] = w[k]
+    if details.get("website"):
+        facts["current_website"] = details["website"]
+    if details.get("site_problems"):
+        facts["problems_with_current_website"] = details["site_problems"]
+    if (details.get("map_listing") or {}).get("opening_hours"):
+        facts["opening_hours_from_map"] = details["map_listing"]["opening_hours"]
+    (wd / "facts.json").write_text(json.dumps(facts, indent=2))
+    cat = lead.get("category") or "local business"
+    (wd / "PRODUCT.md").write_text(BUSINESS_PRODUCT_MD.format(business=lead.get("business"), city=lead.get("city") or "town",
+                                                              category_l=cat.lower()))
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)  # always the Pro sign-in
+    links = [w.get(k) for k in ("facebook", "instagram", "yelp", "google_maps") if w.get(k)]
+    prompt = BUILD_PROMPT.format(business=lead.get("business"), category=cat, city=lead.get("city") or "unknown",
+                                 website=details.get("website") or w.get("website") or "none",
+                                 links=", ".join(links) or "none",
+                                 phone_note=f" ({lead['phone']})" if lead.get("phone") else " if they have a phone")
+    imp = ".claude/skills/impeccable/scripts/impeccable"
+    allowed = ["Skill", "Read", "Glob", "Grep", "WebSearch", "WebFetch",
+               "Write(./site/**)", "Edit(./site/**)",
+               f"Bash({imp}:*)", f"Bash(sh {imp}:*)", f"Bash({wd.resolve()}/{imp}:*)", f'Bash("{wd.resolve()}/{imp}":*)',
+               f"Bash({Path(skill_dir).resolve()}/scripts/impeccable:*)",
+               "Bash(blender --background:*)", "Bash(which blender)"]
+    cmd = [claude_path, "-p", "--output-format", "json", "--no-session-persistence",
+           "--allowedTools", ",".join(allowed), "--disallowedTools", "NotebookEdit"]
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=str(wd), env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if (wd / "site" / "index.html").exists():
+            return {"note": "finished by time limit"}
+        raise AIError("The Design Agent took too long to build the website.")
+    out = (r.stdout or "").strip()
+    try:
+        data = json.loads(out.splitlines()[-1]) if out else {}
+    except json.JSONDecodeError:
+        data = {"result": out}
+    text = (data.get("result") or "").strip()
+    if data.get("is_error") or r.returncode != 0:
+        low = (text or r.stderr or out).lower()
+        if "login" in low or "auth" in low:
+            raise AIError("Claude Code on this Mac isn't signed in.")
+        if "limit" in low or "usage" in low:
+            raise AIError("USAGE_LIMIT")
+        if not (wd / "site" / "index.html").exists():
+            raise AIError("Website build failed: " + (text or r.stderr or out)[:200])
+    if not (wd / "site" / "index.html").exists():
+        raise AIError("The Design Agent finished without writing the website.")
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        summary = json.loads(text[start:end + 1]) if 0 <= start < end else {}
+    except json.JSONDecodeError:
+        summary = {}
+    return summary if isinstance(summary, dict) else {}

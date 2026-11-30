@@ -26,6 +26,7 @@ import random
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import webbrowser
@@ -218,7 +219,7 @@ CREATE TABLE IF NOT EXISTS stripe_payments (
 # Columns added after the first version. Older databases get them automatically.
 NEW_COLUMNS = {
     "agents": [("instructions", "TEXT")],
-    "websites": [("content", "TEXT"), ("design_status", "TEXT")],
+    "websites": [("content", "TEXT"), ("design_status", "TEXT"), ("built_dir", "TEXT"), ("design_check", "TEXT")],
     "drafts": [("kind", "TEXT"), ("approved_at", "TEXT")],
     "leads": [("description", "TEXT"), ("services", "TEXT"), ("hours", "TEXT"), ("lat", "REAL"), ("lng", "REAL"), ("osm_id", "TEXT"), ("details", "TEXT"), ("research_status", "TEXT")],
 }
@@ -691,7 +692,7 @@ def queue_design(site_ids):
     ids = [int(i) for i in site_ids]
     with db_lock:
         for i in ids:
-            conn.execute("UPDATE websites SET design_status='queued' WHERE id=? AND coalesce(design_status,'')!='running'", (i,))
+            conn.execute("UPDATE websites SET design_status='queued' WHERE id=?", (i,))
         conn.commit()
     for i in ids:
         design_q.put(i)
@@ -746,7 +747,50 @@ def design_worker():
                 conn.commit()
 
 
+IMPECCABLE_DIR = ROOT / ".claude" / "skills" / "impeccable"
+
+
+def impeccable_check(html_file):
+    """Run Impeccable's design checker on a built page. Returns the list of findings (empty = clean)."""
+    launcher = IMPECCABLE_DIR / "scripts" / "impeccable"
+    if not launcher.exists():
+        return None
+    try:
+        r = subprocess.run(["sh", str(launcher), "detect", "--json", "--no-advisory", str(html_file)],
+                           capture_output=True, text=True, timeout=180)
+        found = json.loads(r.stdout or "[]")
+        return found if isinstance(found, list) else None
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+
+
 def design_one(site, lead):
+    """The Design Agent designs and codes this business's website with the Impeccable skill,
+    then Impeccable's checker reviews it."""
+    details = json.loads(lead.get("details") or "{}")
+    claude = find_claude_path()
+    wd = DATA_DIR / "agent-design" / f"site-{site['id']}"
+    summary = agent_ai.build_site(claude, lead, details, str(wd), str(IMPECCABLE_DIR))
+    page = wd / "site" / "index.html"
+    found = impeccable_check(page)
+    left = len(found) if found is not None else None
+    check = {"findings": [{"rule": f.get("antipattern"), "name": f.get("name"), "line": f.get("line"), "snippet": f.get("snippet")}
+                          for f in (found or [])][:30], "checked_at": now(), "summary": summary}
+    ts = now()
+    with db_lock:
+        conn.execute("UPDATE websites SET built_dir=?, design_check=?, design_status='done', qa_score=?, updated_at=? WHERE id=?",
+                     (str(wd / "site"), json.dumps(check), max(0, 100 - 8 * left) if left is not None else None, ts, site["id"]))
+        look = summary.get("look") or "a look made for this business"
+        conn.execute("INSERT INTO activities (lead_id,kind,text,created_at) VALUES (?,?,?,?)",
+                     (lead["id"], "agent", f"Design Agent designed and built this business's website with Impeccable: {look} "
+                      + ("Impeccable's design check found nothing to fix." if left == 0 else
+                         f"Impeccable's design check flagged {left} thing{'s' if left != 1 else ''} to look at." if left else ""), ts))
+        agent_note("design", "qa", f"New website for {lead['business']} built with Impeccable" + (f", {left} design flags" if left else ""))
+        conn.commit()
+
+
+def design_one_json(site, lead):
+    """Older, lighter design step (content only, drawn with the built-in template)."""
     details = json.loads(lead.get("details") or "{}")
     claude = find_claude_path()
     c = agent_ai.design_site(claude, lead, details, str(DATA_DIR / "agent-design"))
@@ -844,7 +888,7 @@ def pitch_lead(lead_id):
         if not r or not r["email"]:
             return False, False
         if r["stage"] in ("contacted", "converted"):  # already emailed: just make sure their demo is tailored
-            redo = [x["id"] for x in conn.execute("SELECT id FROM websites WHERE lead_id=? AND content IS NULL AND coalesce(design_status,'') IN ('','failed')", (lead_id,))]
+            redo = [x["id"] for x in conn.execute("SELECT id FROM websites WHERE lead_id=? AND built_dir IS NULL AND coalesce(design_status,'') IN ('','failed')", (lead_id,))]
         else:
             redo = None
     if r and r["email"] and r["stage"] in ("contacted", "converted"):
@@ -887,9 +931,9 @@ def pitch_lead(lead_id):
                 conn.execute("UPDATE agents SET status='awaiting_approval', task='Outreach drafts need your OK', progress=100, updated_at=? WHERE key='sales'", (ts,))
         conn.commit()
         untailored = [r["id"] for r in conn.execute(
-            "SELECT id FROM websites WHERE lead_id=? AND content IS NULL AND coalesce(design_status,'') IN ('','failed')", (lead_id,))]
+            "SELECT id FROM websites WHERE lead_id=? AND built_dir IS NULL AND coalesce(design_status,'') IN ('','failed')", (lead_id,))]
     if untailored:
-        queue_design(untailored)  # the Design Agent tailors it to this business (Claude Code)
+        queue_design(untailored)  # built with the Impeccable design skill  # the Design Agent tailors it to this business (Claude Code)
     claim_link(lead_id)  # Stripe checkout for the "Claim this website" button (only if Stripe is connected)
     return made_site, made_draft
 
@@ -1528,7 +1572,7 @@ LEAD_FIELDS = ["business", "category", "city", "contact_name", "phone", "email",
 SITE_FIELDS = ["lead_id", "name", "template", "color", "tagline", "status", "qa_score"]
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
         ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
-        ".ico": "image/x-icon", ".json": "application/json"}
+        ".ico": "image/x-icon", ".json": "application/json", ".woff2": "font/woff2"}
 
 
 class ApiError(Exception):
@@ -1628,7 +1672,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def preview(self, path):
-        m = re.fullmatch(r"/preview/(\d+)", path)
+        if re.fullmatch(r"/preview/\d+/.+", path):
+            return self.preview_file(path)
+        m = re.fullmatch(r"/preview/(\d+)/?", path)
         if not m:
             raise ApiError(404, "Not found")
         with db_lock:
@@ -1639,7 +1685,37 @@ class Handler(BaseHTTPRequestHandler):
         offer = None
         if lead and lead["osm_id"]:  # real businesses get the "Claim this website" bar with your prices
             offer = {**get_prices(), "url": claim_link(lead["id"], make=False), "agency": "WebTheory"}
+        built = Path(site["built_dir"]) / "index.html" if site["built_dir"] else None
+        if built and built.exists():
+            if not urlparse(self.path).path.endswith("/"):  # fonts and pictures are linked relative to the page
+                self.send_response(302)
+                self.send_header("Location", path.rstrip("/") + "/")
+                self.end_headers()
+                return
+            html = built.read_text(encoding="utf-8", errors="replace")
+            extra = site_builder.demo_extras(site["name"], int(m.group(1)), offer)
+            html = html.replace("</body>", extra + "</body>", 1) if "</body>" in html else html + extra
+            return self.send_html(html)
         self.send_html(site_builder.render_site(dict(site), dict(lead) if lead else None, int(m.group(1)), offer))
+
+    def preview_file(self, path):
+        """Fonts, pictures and other files that belong to a built website."""
+        m = re.fullmatch(r"/preview/(\d+)/(.+)", path)
+        with db_lock:
+            site = conn.execute("SELECT built_dir FROM websites WHERE id=?", (int(m.group(1)),)).fetchone() if m else None
+        if not site or not site["built_dir"]:
+            raise ApiError(404, "Not found")
+        base = Path(site["built_dir"]).resolve()
+        f = (base / m.group(2)).resolve()
+        if base not in f.parents or not f.is_file():
+            raise ApiError(404, "Not found")
+        types = {**MIME, ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".woff": "font/woff"}
+        body = f.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", types.get(f.suffix.lower(), "application/octet-stream"))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     # --- Stripe payments and settings ---
     # These talk to Stripe over the internet, so the database is only locked
@@ -2372,6 +2448,14 @@ def main():
         queue_research(waiting)
     threading.Thread(target=safe_check_known_websites, daemon=True).start()
     redo = [r["id"] for r in conn.execute("SELECT id FROM websites WHERE design_status IN ('queued','running','paused')")]
+    if not conn.execute("SELECT 1 FROM settings WHERE key='impeccable_rebuild'").fetchone():
+        # once: rebuild the demos made with the old template, this time designed with Impeccable
+        redo += [r["id"] for r in conn.execute(
+            "SELECT w.id FROM websites w JOIN leads l ON l.id=w.lead_id WHERE w.built_dir IS NULL AND w.design_status='done'"
+            " AND l.osm_id IS NOT NULL AND coalesce(l.email,'')!=''")]
+        conn.execute("UPDATE websites SET design_status='queued' WHERE id IN (%s)" % ",".join(str(i) for i in redo) if redo else "SELECT 1")
+        conn.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('impeccable_rebuild','1')")
+        conn.commit()
     if redo:  # finish tailoring websites that were waiting when the app last stopped
         queue_design(redo)
     threading.Thread(target=followup_loop, daemon=True).start()
